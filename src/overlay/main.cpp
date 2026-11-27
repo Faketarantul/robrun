@@ -129,23 +129,86 @@ static bool read_camera(IMemory& m, uint32_t pid, const Chain& c, Camera& cam,
   return false;
 }
 
-// Il2Cpp array: length +0x18, data +0x20 (8-byte refs).
-static bool read_ref_array(IMemory& m, uint32_t pid, uint64_t arr,
-                           std::vector<uint64_t>& out) {
-  if (!arr) return false;
-  uint32_t count = 0;
-  if (!m.read(pid, arr + kArrLength, &count, 4)) return false;
-  if (count > kArrMax) count = kArrMax;
+// Read a list of object refs. Handles all three shapes the game data
+// can take, picking the interpretation whose sample pointers look like
+// canonical user-mode references:
+//   ARRAY: length +0x18, refs inline at +0x20 (Il2Cpp array)
+//   LIST:  _items +0x10 -> array, _size +0x18 (Il2Cpp List<T>)
+//   VECTOR: begin +0x0, end +0x8 (native std::vector-like)
+static bool canonical_ref(uint64_t p) {
+  return p > 0x10000ULL && p < 0x800000000000ULL && (p & 7) == 0;
+}
+
+static int score_ref_data(IMemory& m, uint32_t pid, uint64_t data, uint32_t count) {
+  if (!data || !count) return -1;
+  uint64_t sample[4] = {};
+  uint32_t n = count < 4 ? count : 4;
+  if (!m.read(pid, data, sample, n * 8)) return -1;
+  int s = 0;
+  for (uint32_t i = 0; i < n; ++i)
+    if (canonical_ref(sample[i])) ++s;
+  return s;
+}
+
+static bool read_ref_list(IMemory& m, uint32_t pid, uint64_t obj,
+                          std::vector<uint64_t>& out) {
+  out.clear();
+  if (!obj) return false;
+  uint64_t q10 = 0, q18 = 0;
+  m.read(pid, obj + 0x10, &q10, 8);
+  m.read(pid, obj + 0x18, &q18, 8);
+
+  // Candidate A: Il2Cpp array at obj (count +0x18, data +0x20).
+  uint32_t countA = (uint32_t)q18;
+  if (countA > kArrMax) countA = kArrMax;
+  uint64_t dataA = obj + kArrData;
+  int scoreA = score_ref_data(m, pid, dataA, countA);
+
+  // Candidate B: List<T> at obj (_items +0x10 -> array).
+  uint64_t dataB = 0;
+  uint32_t countB = 0;
+  int scoreB = -1;
+  if (canonical_ref(q10)) {
+    dataB = q10 + kArrData;
+    countB = (uint32_t)q18;
+    if (countB > kArrMax) countB = kArrMax;
+    scoreB = score_ref_data(m, pid, dataB, countB);
+  }
+
+  // Candidate C: native vector (begin +0x0, end +0x8).
+  uint64_t dataC = 0;
+  uint32_t countC = 0;
+  int scoreC = -1;
+  {
+    uint64_t begin = 0, end = 0;
+    m.read(pid, obj, &begin, 8);
+    m.read(pid, obj + 8, &end, 8);
+    if (canonical_ref(begin) && end > begin && (end - begin) % 8 == 0) {
+      uint64_t n = (end - begin) / 8;
+      if (n <= kArrMax) {
+        dataC = begin;
+        countC = (uint32_t)n;
+        scoreC = score_ref_data(m, pid, dataC, countC);
+      }
+    }
+  }
+
+  uint64_t data = dataA;
+  uint32_t count = countA;
+  int best = scoreA;
+  if (scoreB > best) { best = scoreB; data = dataB; count = countB; }
+  if (scoreC > best) { best = scoreC; data = dataC; count = countC; }
+  if (best <= 0) return false; // nothing looks like a ref list
+
   out.resize(count);
   if (!count) return true;
-  // Bulk-fetch pointers 64 per call.
   size_t got = 0;
   while (got < count) {
     size_t n = (count - got > kShmBulkMax) ? kShmBulkMax : (count - got);
     std::vector<BulkReq> reqs;
     reqs.reserve(n);
     for (size_t i = 0; i < n; ++i)
-      reqs.push_back({arr + kArrData + (got + i) * 8, (uint32_t)(i * 8), 8});
+      reqs.push_back({data + (got + i) * 8, (uint32_t)(i * 8), 8});
     if (!m.bulk_read(pid, reqs, (uint32_t)(n * 8), out.data() + got)) return false;
     got += n;
   }
@@ -191,7 +254,8 @@ static void read_entities(IMemory& m, uint32_t pid, const std::vector<uint64_t>&
         if (!finite(e.pos)) continue;
         std::memcpy(&e.team, buf + k * 17 + 12, 4);
         e.dead = buf[k * 17 + 16] != 0;
-        if (e.dead && !s.show_dead) continue;
+        // NOTE: dead is never dropped - if the offset drifts, dropping
+        // would erase everyone. Dead players are drawn dimmed instead.
         e.dist = length(sub(e.pos, cam.pos));
         if (e.dist > s.max_dist) continue;
         out.push_back(e);
@@ -216,7 +280,7 @@ static void read_loot(IMemory& m, uint32_t pid, const Chain& c, const Camera& ca
   uint64_t arr = 0;
   if (!read_u64(m, pid, c.world + kOffLootListInWorld, arr) || !arr) return;
   std::vector<uint64_t> items;
-  if (!read_ref_array(m, pid, arr, items)) return;
+  if (!read_ref_list(m, pid, arr, items)) return;
   size_t i = 0;
   while (i < items.size()) {
     size_t n = (items.size() - i > 32) ? 32 : (items.size() - i);
@@ -332,12 +396,14 @@ static void do_aim(const Settings& s, const Camera& cam, const std::vector<Entit
 static bool g_chain_ok = false;
 
 // Full kernel heap scan for the Game instance (validated by klass
-// headers on every chain hop). Pages the scan until found or the heap
-// is exhausted. Used at attach AND to reconnect after loading screens
-// (lobby<->match) recreate the object graph - no manual restart ever.
-static uint64_t find_game(IMemory& mem, uint32_t pid, const uint64_t* kp) {
+// headers on every chain hop). Pages the scan until found, the heap is
+// exhausted, or `stop` is raised. Used at attach AND to reconnect after
+// loading screens (lobby<->match) recreate the object graph.
+static uint64_t find_game(IMemory& mem, uint32_t pid, const uint64_t* kp,
+                          volatile LONG* stop = nullptr) {
   uint64_t resume = 0;
   while (true) {
+    if (stop && InterlockedCompareExchange(stop, 0, 0)) return 0;
     std::vector<uint64_t> cands;
     if (!mem.scan(pid, kp[0], resume, 0x100, cands)) return 0;
     for (uint64_t cand : cands) {
@@ -353,6 +419,32 @@ static uint64_t find_game(IMemory& mem, uint32_t pid, const uint64_t* kp) {
     }
     if (!resume) return 0;
   }
+}
+
+// Background scanner: heap re-scans run OFF the render loop so a
+// loading screen can never freeze the menu or input.
+static struct ScanState {
+  IMemory* mem = nullptr;
+  uint32_t pid = 0;
+  uint64_t kp[6] = {};
+  volatile LONG64 found = 0; // set by scanner, consumed by the loop
+  volatile LONG stop = 0;
+} g_scan;
+
+static DWORD WINAPI ScanThreadProc(LPVOID) {
+  while (!InterlockedCompareExchange(&g_scan.stop, 0, 0)) {
+    if (InterlockedCompareExchange64(&g_scan.found, 0, 0) == 0) {
+      uint64_t g = find_game(*g_scan.mem, g_scan.pid, g_scan.kp, &g_scan.stop);
+      if (g) {
+        InterlockedExchange64(&g_scan.found, (LONG64)g);
+      } else {
+        Sleep(1500);
+      }
+    } else {
+      Sleep(500);
+    }
+  }
+  return 0;
 }
 
 // Transport diagnostics: when the driver is invisible, say exactly WHY
@@ -399,6 +491,7 @@ int main() {
   // Declared before the first goto (C++ goto cannot bypass inits).
   uint64_t klassPtr[6] = {0};
   uint64_t game = 0;
+  HANDLE hScan = nullptr;
   WNDCLASSW wc{};
   HWND hwnd = nullptr;
 
@@ -495,13 +588,18 @@ int main() {
   SetLayeredWindowAttributes(hwnd, RGB(0, 0, 0), 0, LWA_COLORKEY);
   ShowWindow(hwnd, SW_SHOW);
 
+  // Start the background scanner (idles while the chain is healthy).
+  g_scan.mem = &mem;
+  g_scan.pid = pid;
+  std::memcpy(g_scan.kp, klassPtr, sizeof(g_scan.kp));
+  InterlockedExchange64(&g_scan.found, (LONG64)game);
+  hScan = CreateThread(nullptr, 0, ScanThreadProc, nullptr, 0, nullptr);
+
   {
     bool prevMenuKey = false;
     uint64_t sticky = 0;
     ULONGLONG tLastAlive = GetTickCount64();
     ULONGLONG tLastFps = GetTickCount64();
-    ULONGLONG tRescan = 0;
-    int chain_fails = 0;
     int fps = 0, fpsShown = 0;
     bool warnedLootFilter = false;
 
@@ -558,26 +656,19 @@ int main() {
       // ---- Full per-frame reading (never hover-dependent) ----
       if (resolve_chain(mem, pid, game, chain)) {
         g_chain_ok = true;
-        chain_fails = 0;
       } else {
         // Loading screens (lobby<->match) tear the object graph down and
-        // rebuild it. Ride them out: ignore transient read hiccups for a
-        // few frames, then re-pin the Game instance with a full kernel
-        // scan. The overlay never needs a manual restart.
+        // rebuild it. The background scanner re-finds the Game instance;
+        // this loop only adopts its result - never blocks, so the menu
+        // and input stay instant and no restart is ever needed.
         g_chain_ok = false;
-        if (++chain_fails > 30 && tFrame - tRescan > 2000) {
-          tRescan = tFrame;
-          chain_fails = 0;
-          std::printf("[NZL] session reloading - rescanning for Game...\n");
-          uint64_t g2 = find_game(mem, pid, klassPtr);
-          if (g2) {
-            game = g2;
-            if (resolve_chain(mem, pid, game, chain)) {
-              g_chain_ok = true;
-              std::printf("[NZL] re-attached to Game=0x%llx\n", (unsigned long long)game);
-            }
-          } else {
-            std::printf("[NZL] game session not ready yet - will retry.\n");
+        LONG64 g2 = InterlockedCompareExchange64(&g_scan.found, 0, 0);
+        if (g2) {
+          game = (uint64_t)g2;
+          InterlockedExchange64(&g_scan.found, 0); // scanner idles again
+          if (resolve_chain(mem, pid, game, chain)) {
+            g_chain_ok = true;
+            std::printf("[NZL] re-attached to Game=0x%llx\n", (unsigned long long)game);
           }
         }
       }
@@ -586,7 +677,7 @@ int main() {
       read_camera(mem, pid, chain, cam, g_settings.basis_quat);
 
       std::vector<uint64_t> chars;
-      if (chain.chars) read_ref_array(mem, pid, chain.chars, chars);
+      if (chain.chars) read_ref_list(mem, pid, chain.chars, chars);
 
       std::vector<Entity> ents;
       if (cam.ok && !chars.empty())
@@ -624,7 +715,7 @@ int main() {
           Vec2 hp{};
           if (!w2s(head, cam.pos, cam.fwd, cam.right, cam.up, g_settings.fov, SW, SH, hp))
             continue;
-          COLORREF col = e.dead ? pal.dead
+          COLORREF col = (e.dead && !g_settings.show_dead) ? pal.dead
                       : (g_settings.team_color ? (e.team ? pal.team : pal.enemy) : pal.enemy);
           HPEN pen = CreatePen(PS_SOLID, e.dead ? 1 : 2, col);
           HGDIOBJ oldPen = SelectObject(memDc, pen);
@@ -757,7 +848,16 @@ int main() {
         if (tFrame - tLastFps >= 1000) {
           fpsShown = fps; fps = 0; tLastFps = tFrame;
         }
-        draw_text(memDc, 12, 30, RGB(140, 140, 160), "%d fps (%zu players)", fpsShown, ents.size());
+        draw_text(memDc, 12, 48, RGB(140, 140, 160), "%d fps (%zu players)", fpsShown, ents.size());
+      }
+      // Always-on pipeline diagnostics: if ESP is empty this line shows
+      // exactly which stage broke (chain/camera/char list/projection).
+      {
+        size_t on = 0;
+        for (auto& e : ents) if (e.onscreen) ++on;
+        draw_text(memDc, 12, 30, RGB(120, 220, 120),
+                  "diag chain:%d cam:%d chars:%zu ents:%zu onscreen:%zu",
+                  (int)g_chain_ok, (int)cam.ok, chars.size(), ents.size(), on);
       }
 
       // Menu.
@@ -800,6 +900,13 @@ int main() {
     DeleteDC(memDc);
     ReleaseDC(hwnd, screenDc);
     DestroyWindow(hwnd);
+  }
+
+  // Stop the scanner BEFORE tearing the transport down.
+  InterlockedExchange(&g_scan.stop, 1);
+  if (hScan) {
+    WaitForSingleObject(hScan, 15000);
+    CloseHandle(hScan);
   }
 
   save_settings("nzl_settings.ini", g_settings);

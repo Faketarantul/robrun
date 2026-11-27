@@ -7,10 +7,19 @@
 
 namespace nzl {
 
+// Re-entrant client-side lock: the shared-memory protocol is strictly
+// one-at-a-time (single header), so every entry point - including calls
+// from the background scanner thread - serializes here.
+struct AutoLock {
+  CRITICAL_SECTION& cs;
+  explicit AutoLock(CRITICAL_SECTION& c) : cs(c) { EnterCriticalSection(&cs); }
+  ~AutoLock() { LeaveCriticalSection(&cs); }
+};
+
 class DriverMemory : public IMemory {
  public:
-  DriverMemory() = default;
-  ~DriverMemory() override { detach(); }
+  DriverMemory() { InitializeCriticalSection(&cs_); }
+  ~DriverMemory() override { detach(); DeleteCriticalSection(&cs_); }
 
   bool attach() {
     timeBeginPeriod(1);
@@ -46,26 +55,31 @@ class DriverMemory : public IMemory {
     return true;
   }
   bool write(uint32_t pid, uint64_t addr, const void* src, uint32_t size) override {
+    AutoLock lock(cs_);
     std::memcpy((void*)(view_ + kOffData), src, size);
     return call(Cmd::Write, pid, addr, size, 0, 0);
   }
   bool get_peb(uint32_t pid, uint64_t& peb) override {
+    AutoLock lock(cs_);
     if (!call(Cmd::GetPeb, pid, 0, 0, 0, 0)) return false;
     std::memcpy(&peb, (const void*)(view_ + kOffData), 8);
     return true;
   }
   bool get_image_base(uint32_t pid, uint64_t& base) override {
+    AutoLock lock(cs_);
     if (!call(Cmd::GetImageBase, pid, 0, 0, 0, 0)) return false;
     std::memcpy(&base, (const void*)(view_ + kOffData), 8);
     return true;
   }
   bool query_vm(uint32_t pid, uint64_t addr, QueryResult& out) override {
+    AutoLock lock(cs_);
     if (!call(Cmd::QueryVm, pid, addr, 0, 0, 0)) return false;
     std::memcpy(&out, (const void*)(view_ + kOffQuery), sizeof(out));
     return true;
   }
   bool bulk_read(uint32_t pid, const std::vector<BulkReq>& reqs,
                  uint32_t total, void* dst) override {
+    AutoLock lock(cs_);
     if (reqs.empty() || reqs.size() > kShmBulkMax) return false;
     // Fill bulk table at 0x54.
     for (size_t i = 0; i < reqs.size(); ++i) {
@@ -85,6 +99,7 @@ class DriverMemory : public IMemory {
   }
   bool scan(uint32_t pid, uint64_t pattern, uint64_t& resume,
             uint32_t max_results, std::vector<uint64_t>& out) override {
+    AutoLock lock(cs_);
     std::memcpy((void*)(view_ + kOffData), &pattern, 8);
     if (!call(Cmd::Scan, pid, resume, 0, max_results, 0)) return false;
     uint32_t n = 0;
@@ -100,6 +115,7 @@ class DriverMemory : public IMemory {
   // driver without a reboot. The view is unmapped by the driver, so we
   // must not touch it afterwards — detach() only closes our handle.
   void shutdown() override {
+    AutoLock lock(cs_);
     if (!view_) return;
     auto* h = (ShmHeader*)view_;
     h->magic = magic_;
@@ -140,10 +156,44 @@ class DriverMemory : public IMemory {
   HANDLE hMap_ = nullptr;
   volatile uint8_t* view_ = nullptr;
   uint32_t magic_ = 0;
+  CRITICAL_SECTION cs_;
 };
 
 // ---- GameAssembly finder (PEB/VM walk, mirrors original 0x140003440) ----
 uint64_t find_game_assembly(IMemory& mem, uint32_t pid) {
+  // Fast path: PEB -> Ldr -> InLoadOrderModuleList (tens of reads,
+  // milliseconds). The old VAD walk below is the slow fallback.
+  uint64_t peb = 0;
+  if (mem.get_peb(pid, peb) && peb) {
+    uint64_t ldr = 0;
+    if (mem.read(pid, peb + 0x18, &ldr, 8) && ldr) {
+      uint64_t head = ldr + 0x10; // InLoadOrderModuleList head
+      uint64_t flink = 0;
+      if (mem.read(pid, head, &flink, 8) && flink) {
+        for (int i = 0; i < 512 && flink && flink != head; ++i) {
+          uint64_t base = 0, namePtr = 0;
+          uint16_t nameLen = 0;
+          mem.read(pid, flink + 0x30, &base, 8);
+          mem.read(pid, flink + 0x58, &nameLen, 2);
+          mem.read(pid, flink + 0x60, &namePtr, 8);
+          if (base && namePtr && nameLen >= 2 && nameLen < 256) {
+            uint16_t wname[128] = {0};
+            uint32_t n = nameLen / 2;
+            if (n > 127) n = 127;
+            if (mem.read(pid, namePtr, wname, n * 2)) {
+              char ascii[128] = {0};
+              for (uint32_t k = 0; k < n; ++k) ascii[k] = (char)wname[k];
+              if (_stricmp(ascii, "GameAssembly.dll") == 0) return base;
+            }
+          }
+          uint64_t next = 0;
+          if (!mem.read(pid, flink, &next, 8) || next == flink) break;
+          flink = next;
+        }
+      }
+    }
+  }
+  // Fallback: VAD walk (original method).
   uint64_t cur = 0x10000;
   for (int iter = 0; iter < 0x4000; ++iter) {
     QueryResult q{};
