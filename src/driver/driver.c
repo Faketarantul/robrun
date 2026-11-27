@@ -16,7 +16,6 @@
 // Build: WDK (see README). The driver has no DriverUnload; kdmapper
 // maps it and the worker thread runs until cmd 10.
 #include <ntddk.h>
-#include <ntstrsafe.h>
 
 // ---- Compatibility declarations ------------------------------------
 // MmCopyVirtualMemory is exported by ntoskrnl but absent from WDK
@@ -381,7 +380,12 @@ static VOID Worker(PVOID ctx) {
 static NTSTATUS CreateSectionAndPublish(const WCHAR key[9]) {
   UNICODE_STRING name;
   WCHAR full[64];
-  RtlStringCbPrintfW(full, sizeof(full), L"\\BaseNamedObjects\\%s", key);
+  // Concatenate L"\\BaseNamedObjects\\" + key without CRT (kernel-safe).
+  static const WCHAR prefix[] = L"\\BaseNamedObjects\\";
+  int i = 0;
+  for (; prefix[i] != 0 && i < 62; ++i) full[i] = prefix[i];
+  for (int k = 0; key[k] != 0 && i < 62; ++k, ++i) full[i] = key[k];
+  full[i] = 0;
   RtlInitUnicodeString(&name, full);
   OBJECT_ATTRIBUTES oa;
   InitializeObjectAttributes(&oa, &name, OBJ_CASE_INSENSITIVE, NULL, NULL);
