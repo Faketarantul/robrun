@@ -1,0 +1,6 @@
+build/
+nzl_settings.ini
+*.obj
+*.exe
+*.sys
+__pycache__/
