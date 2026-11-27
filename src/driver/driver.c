@@ -419,7 +419,7 @@ static NTSTATUS BuildSectionSecurity(ULONG64* sdAbsQ, UCHAR* aclBuf, UCHAR* sidS
   RtlZeroMemory(sdAbs, SECURITY_DESCRIPTOR_MIN_LENGTH);
   NTSTATUS st = RtlCreateSecurityDescriptor((PVOID)sdAbs, SECURITY_DESCRIPTOR_REVISION);
   if (!NT_SUCCESS(st)) return st;
-  st = RtlCreateAcl((PVOID)aclBuf, 0x200, ACL_REVISION);
+  st = RtlCreateAcl((PVOID)aclBuf, 0x100, ACL_REVISION);
   if (!NT_SUCCESS(st)) return st;
 
   RtlZeroMemory(sidSys, 16);
@@ -436,8 +436,18 @@ static NTSTATUS BuildSectionSecurity(ULONG64* sdAbsQ, UCHAR* aclBuf, UCHAR* sidS
   if (!NT_SUCCESS(st)) return st;
   SetDaclAbs(sdAbsQ, aclBuf);
 
-  *relLen = 0x200;
+  // The self-relative SD inlines the whole ACL (its declared AclSize),
+  // so the buffer must hold SD(40) + ACL. 0x280 > 40+0x100 - always fits.
+  *relLen = 0x280;
   return RtlAbsoluteToSelfRelativeSD((PVOID)sdAbs, (PVOID)sdRel, relLen);
+}
+
+// Publish an init step to the registry so failures are observable
+// (the overlay prints InitStatus while waiting: 5=ready, negative=step).
+static void SetInitStatus(HANDLE key, LONG st) {
+  UNICODE_STRING n;
+  RtlInitUnicodeString(&n, L"InitStatus");
+  ZwSetValueKey(key, &n, 0, REG_DWORD, &st, sizeof(st));
 }
 
 static NTSTATUS CreateSectionAndPublish(const WCHAR key[9]) {
@@ -451,12 +461,34 @@ static NTSTATUS CreateSectionAndPublish(const WCHAR key[9]) {
   full[i] = 0;
   RtlInitUnicodeString(&name, full);
 
-  ULONG64 sdAbsQ[5]; // 40 B SECURITY_DESCRIPTOR, 8-aligned for pointer fields
-  UCHAR aclBuf[0x200];
-  UCHAR sidSys[16], sidAdm[24], sdRel[0x200];
-  ULONG sdRelLen = 0x200;
-  NTSTATUS st = BuildSectionSecurity(sdAbsQ, aclBuf, sidSys, sidAdm, sdRel, &sdRelLen);
+  // Registry FIRST so InitStatus is always observable. HKLM\SYSTEM\
+  // NaCoreFilter { Key=magic, Shm=key, InitStatus=step }. ZwCreateKey
+  // opens a stale key from a crashed run and the writes below fix it.
+  UNICODE_STRING regPath;
+  RtlInitUnicodeString(&regPath, L"\\Registry\\Machine\\SYSTEM\\NaCoreFilter");
+  OBJECT_ATTRIBUTES roa;
+  InitializeObjectAttributes(&roa, &regPath, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE,
+                             NULL, NULL);
+  HANDLE hKey = NULL;
+  NTSTATUS st = ZwCreateKey(&hKey, KEY_ALL_ACCESS, &roa, 0, NULL,
+                            REG_OPTION_NON_VOLATILE, NULL);
   if (!NT_SUCCESS(st)) return st;
+  g_regKey = hKey; // kept open for shutdown
+  SetInitStatus(hKey, 1);
+  UNICODE_STRING vKey, vShm;
+  RtlInitUnicodeString(&vKey, L"Key");
+  RtlInitUnicodeString(&vShm, L"Shm");
+  ZwSetValueKey(hKey, &vKey, 0, REG_DWORD, &g_magic, sizeof(g_magic));
+  ZwSetValueKey(hKey, &vShm, 0, REG_SZ, (PVOID)key, 9 * sizeof(WCHAR));
+
+  ULONG64 sdAbsQ[5]; // 40 B SECURITY_DESCRIPTOR, 8-aligned for pointer fields
+  UCHAR aclBuf[0x100]; // 2 ACEs need ~56 B
+  UCHAR sidSys[16], sidAdm[24];
+  UCHAR sdRel[0x280]; // must hold SD(40) + ACL(0x100) inlined
+  ULONG sdRelLen = sizeof(sdRel);
+  st = BuildSectionSecurity(sdAbsQ, aclBuf, sidSys, sidAdm, sdRel, &sdRelLen);
+  if (!NT_SUCCESS(st)) { SetInitStatus(hKey, -2); return st; }
+  SetInitStatus(hKey, 2);
 
   OBJECT_ATTRIBUTES oa;
   InitializeObjectAttributes(&oa, &name, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE,
@@ -467,34 +499,18 @@ static NTSTATUS CreateSectionAndPublish(const WCHAR key[9]) {
   HANDLE hSec = NULL;
   st = ZwCreateSection(&hSec, SECTION_ALL_ACCESS, &oa, &maxSize,
                        PAGE_READWRITE, SEC_COMMIT, NULL);
-  if (!NT_SUCCESS(st)) return st;
+  if (!NT_SUCCESS(st)) { SetInitStatus(hKey, -3); return st; }
   g_secHandle = hSec; // kept open for shutdown
+  SetInitStatus(hKey, 3);
 
   SIZE_T viewSize = SHM_SIZE;
   PVOID view = NULL;
   st = ZwMapViewOfSection(hSec, (HANDLE)-1, &view, 0, 0, NULL, &viewSize,
                           ViewUnmap, 0, PAGE_READWRITE);
-  if (!NT_SUCCESS(st)) return st;
+  if (!NT_SUCCESS(st)) { SetInitStatus(hKey, -4); return st; }
   g_view = view;
   RtlZeroMemory(view, SHM_SIZE);
-
-  // Registry: HKLM\SYSTEM\NaCoreFilter { Key=magic, Shm=key }.
-  // ZwCreateKey opens the existing key if a stale one survived a crash
-  // and the value writes below overwrite the stale contents.
-  UNICODE_STRING regPath;
-  RtlInitUnicodeString(&regPath, L"\\Registry\\Machine\\SYSTEM\\NaCoreFilter");
-  OBJECT_ATTRIBUTES roa;
-  InitializeObjectAttributes(&roa, &regPath, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE,
-                             NULL, NULL);
-  HANDLE hKey = NULL;
-  st = ZwCreateKey(&hKey, KEY_ALL_ACCESS, &roa, 0, NULL, REG_OPTION_NON_VOLATILE, NULL);
-  if (!NT_SUCCESS(st)) return st;
-  g_regKey = hKey; // kept open for shutdown
-  UNICODE_STRING vKey, vShm;
-  RtlInitUnicodeString(&vKey, L"Key");
-  RtlInitUnicodeString(&vShm, L"Shm");
-  ZwSetValueKey(hKey, &vKey, 0, REG_DWORD, &g_magic, sizeof(g_magic));
-  ZwSetValueKey(hKey, &vShm, 0, REG_SZ, (PVOID)key, 9 * sizeof(WCHAR));
+  SetInitStatus(hKey, 5); // transport ready
   return STATUS_SUCCESS;
 }
 
@@ -515,9 +531,10 @@ static VOID InitThread(PVOID ctx) {
     PsTerminateSystemThread(STATUS_SUCCESS);
     return;
   }
-  // Init failed (e.g. section name collision): leave no trace behind.
+  // Init failed: keep the registry key with its InitStatus so the
+  // overlay can report which step broke; drop the other handles.
   if (g_secHandle) { ZwClose(g_secHandle); g_secHandle = NULL; }
-  if (g_regKey) { ZwDeleteKey(g_regKey); ZwClose(g_regKey); g_regKey = NULL; }
+  if (g_regKey) { ZwClose(g_regKey); g_regKey = NULL; }
   PsTerminateSystemThread(st);
 }
 

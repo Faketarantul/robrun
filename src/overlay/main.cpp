@@ -355,6 +355,42 @@ static uint64_t find_game(IMemory& mem, uint32_t pid, const uint64_t* kp) {
   }
 }
 
+// Transport diagnostics: when the driver is invisible, say exactly WHY
+// (registry missing / which init step failed / section unopenable /
+// handshake failing) instead of a generic "waiting for driver".
+static void print_transport_diag() {
+  HKEY h = NULL;
+  LSTATUS r = RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SYSTEM\\NaCoreFilter", 0, KEY_READ, &h);
+  if (r != ERROR_SUCCESS) {
+    std::printf("[NZL] diag: registry key missing - driver init never published (err=%lu)\n",
+                (unsigned long)r);
+    return;
+  }
+  DWORD st = 0, sz = 4;
+  LSTATUS rs = RegQueryValueExW(h, L"InitStatus", NULL, NULL, (BYTE*)&st, &sz);
+  WCHAR shm[64] = {0};
+  DWORD ssz = sizeof(shm);
+  RegQueryValueExW(h, L"Shm", NULL, NULL, (BYTE*)shm, &ssz);
+  RegCloseKey(h);
+  if (rs == ERROR_SUCCESS)
+    std::printf("[NZL] diag: driver InitStatus=%ld (5=ready, -2=SD, -3=section, -4=map)\n",
+                (long)st);
+  else
+    std::printf("[NZL] diag: registry key exists but no InitStatus (old driver build)\n");
+  if (shm[0]) {
+    WCHAR full[80];
+    swprintf_s(full, L"Global\\%s", shm);
+    HANDLE hm = OpenFileMappingW(FILE_MAP_ALL_ACCESS, FALSE, full);
+    if (!hm) {
+      std::printf("[NZL] diag: section not openable, GetLastError=%lu\n",
+                  (unsigned long)GetLastError());
+    } else {
+      CloseHandle(hm);
+      std::printf("[NZL] diag: section OK - transport handshake/probe failing\n");
+    }
+  }
+}
+
 // ---------------------------------------------------------------- main
 int main() {
   std::printf("[NZL Studio overlay v2] INSERT=menu, END=exit, hold aim_key to aim.\n");
@@ -382,8 +418,11 @@ int main() {
     if (g_mem) {
       QueryResult probe{};
       if (g_mem->query_vm(pid, 0x10000, probe)) break;
+      std::printf("[NZL] transport mapped but handshake failed - retrying...\n");
       delete g_mem;
       g_mem = nullptr;
+    } else {
+      print_transport_diag();
     }
     std::printf("[NZL] waiting for driver (run NZL-LoadDriver.ps1 as admin)...\n");
     Sleep(2000);
