@@ -12,14 +12,15 @@ if (-not $isAdmin) {
   exit 1
 }
 
-# Already loaded? Check registry + section.
+# Already loaded? Check registry + section (OpenExisting maps to a real
+# OpenFileMappingW, so a live driver's section opens successfully).
 $regPath = "HKLM:\SYSTEM\NaCoreFilter"
 if (Test-Path $regPath) {
   $shm = (Get-ItemProperty -Path $regPath -Name Shm -ErrorAction SilentlyContinue).Shm
   if ($shm) {
     try {
-      $h = [System.IO.File]::Open("Global\$shm", 'Open', 'ReadWrite', 'None')
-      $h.Close()
+      $mm = [System.IO.MemoryMappedFiles.MemoryMappedFile]::OpenExisting("Global\$shm", [System.IO.MemoryMappedFiles.MemoryMappedFileAccess]::ReadWrite)
+      $mm.Dispose()
       Write-Host "[NZL] driver already loaded (transport live). Skipping map."
       exit 0
     } catch {

@@ -6,15 +6,24 @@
 //   Worker thread polls client_seq/server_seq every 0.5 ms and executes
 //   commands 1..10 (see include/nzl/shared.h).
 //
-// Shutdown (cmd 10): the overlay sends this on exit so the driver tears
-// itself down — worker thread stops, section view is unmapped, the
-// section object and registry key are deleted. The driver image pages
-// stay mapped (kdmapper owns that allocation) but are inert: no thread,
-// no section, no registry. The loader can then map a fresh instance
-// immediately — no reboot needed to retest.
+// Lifecycle (mirrors the original driver exactly):
+//   DriverEntry ONLY spawns a system thread (OBJ_KERNEL_HANDLE) and
+//   returns success. All initialization (section creation + mapping,
+//   registry publishing) and the polling loop run inside that system
+//   thread, i.e. in System process context. This matters: kdmapper
+//   calls DriverEntry from the loader process, so a view mapped here
+//   with NtCurrentProcess would land in the loader's USER address space
+//   and the worker (System context) would page-fault on first access
+//   -> BSOD. Doing everything from a system thread maps the view into
+//   the System process where the worker can safely touch it.
 //
-// Build: WDK (see README). The driver has no DriverUnload; kdmapper
-// maps it and the worker thread runs until cmd 10.
+// Shutdown (cmd 10): the overlay sends this on exit so the driver tears
+//   itself down — worker thread stops, section view is unmapped, the
+//   section handle and registry key are deleted. The driver image pages
+//   stay mapped (kdmapper owns that allocation) but are inert. The
+//   loader can map a fresh instance immediately — no reboot needed.
+//
+// Build: WDK (see README), or the mingw cross-check in scripts/build.sh.
 #include <ntddk.h>
 
 // ---- Compatibility declarations ------------------------------------
@@ -49,6 +58,19 @@ NTSYSAPI NTSTATUS NTAPI ZwAllocateVirtualMemory(HANDLE ProcessHandle,
     ULONG AllocationType, ULONG Protect);
 NTSYSAPI VOID NTAPI KeStackAttachProcess(PEPROCESS Process, PRKAPC_STATE ApcState);
 NTSYSAPI VOID NTAPI KeUnstackDetachProcess(PRKAPC_STATE ApcState);
+// Security descriptor helpers (ntoskrnl exports; in WDK ntddk.h too).
+typedef PVOID PISID_IDENTIFIER_AUTHORITY;
+NTSYSAPI NTSTATUS NTAPI RtlCreateAcl(PVOID Acl, ULONG AclLength, ULONG Revision);
+NTSYSAPI VOID NTAPI RtlInitializeSid(PVOID Sid, PISID_IDENTIFIER_AUTHORITY IdentAuth,
+                                     UCHAR SubAuthCount);
+NTSYSAPI PULONG NTAPI RtlSubAuthoritySid(PVOID Sid, ULONG SubAuth);
+NTSYSAPI NTSTATUS NTAPI RtlAddAccessAllowedAce(PVOID Acl, ULONG Revision,
+                                               ULONG AccessMask, PVOID Sid);
+NTSYSAPI NTSTATUS NTAPI RtlAbsoluteToSelfRelativeSD(PVOID AbsSd, PVOID RelSd,
+                                                    PULONG BufferLength);
+#ifndef SECURITY_DESCRIPTOR_MIN_LENGTH
+#define SECURITY_DESCRIPTOR_MIN_LENGTH 40
+#endif
 #ifndef MemoryBasicInformation
 #define MemoryBasicInformation 0
 #endif
@@ -76,15 +98,16 @@ typedef struct _SHM {
   ULONG total;              // +0x28
   NTSTATUS status;          // +0x2c
   ULONG reserved;           // +0x30
-  // +0x34 QueryResult (0x1c), +0x54 BulkEntry[64], +0x454 data[0x10000]
+  // +0x34 QueryResult (0x20), +0x54 BulkEntry[64], +0x454 data[0x10000]
 } SHM;
 
 static ULONG g_magic = 0;
 static PVOID g_view = NULL;
-static HANDLE g_thread = NULL;
-static HANDLE g_secHandle = NULL; // kept open so shutdown can delete it
+static HANDLE g_secHandle = NULL; // kept open so shutdown can close it
 static HANDLE g_regKey = NULL;    // kept open so shutdown can delete it
 static volatile LONG g_stop = 0;
+
+NTSTATUS DriverEntry(PDRIVER_OBJECT drv, PUNICODE_STRING reg);
 
 static void Hex8(ULONG v, WCHAR out[9]) {
   static const WCHAR hex[] = L"0123456789ABCDEF";
@@ -301,23 +324,21 @@ static NTSTATUS DoScan(SHM* s, ULONGLONG* out_resume, ULONG* out_count) {
 }
 
 // ---- Shutdown: tear the transport down so the loader can re-map ----
-// Order matters: ack the client first (so it doesn't hang), then unmap
-// and delete the section + registry key. The worker thread exits right
-// after this returns; it must not touch the view again.
+// Runs in the worker (System context). Ack the client first (so it
+// doesn't hang), then unmap and close. Must not touch the view after.
 static NTSTATUS DoShutdown(SHM* s) {
   LONG c = InterlockedCompareExchange(&s->client_seq, 0, 0);
   s->status = STATUS_SUCCESS;
   InterlockedExchange(&s->server_seq, c); // ack before unmapping
   g_stop = 1;
 
-  // Unmap our view of the section.
   if (g_view) {
-    ZwUnmapViewOfSection((HANDLE)-1, g_view);
+    ZwUnmapViewOfSection((HANDLE)-1, g_view); // same process as mapping
     g_view = NULL;
   }
-  // Close our section handle. The section object is destroyed once the
-  // overlay also closes its mapping (it does so right after sending
-  // this command), so the name disappears and a fresh map can reuse it.
+  // Kernel handle; the section object dies once the overlay also closes
+  // its mapping (it does so right after this command), so the name
+  // disappears and a fresh map can reuse it.
   if (g_secHandle) {
     ZwClose(g_secHandle);
     g_secHandle = NULL;
@@ -331,8 +352,8 @@ static NTSTATUS DoShutdown(SHM* s) {
   return STATUS_SUCCESS;
 }
 
-static VOID Worker(PVOID ctx) {
-  UNREFERENCED_PARAMETER(ctx);
+// ---- Polling loop (runs in the init system thread) ----
+static VOID WorkerLoop(VOID) {
   SHM* s = (SHM*)g_view;
   LARGE_INTEGER delay;
   delay.QuadPart = -5000; // 0.5 ms in 100 ns units
@@ -374,7 +395,49 @@ static VOID Worker(PVOID ctx) {
     }
     KeDelayExecutionThread(KernelMode, FALSE, &delay);
   }
-  PsTerminateSystemThread(STATUS_SUCCESS);
+}
+
+// ---- Section + registry (System context; DACL mirrors the original) ----
+// The original built a self-relative SD granting SYSTEM (S-1-5-18) and
+// Built-in Administrators (S-1-5-32-544) full access, so an elevated
+// overlay can open the section. Kernel-created objects without an SD
+// may carry a default DACL that denies admins, so we set one explicitly.
+// RtlSetSecurityDescriptorDacl is not exported everywhere; set the
+// documented SECURITY_DESCRIPTOR fields directly (x64 layout:
+// +0 Rev, +2 Control, +8 Owner, +16 Group, +24 Sacl, +32 Dacl).
+#define SE_DACL_PRESENT 0x0004
+static void SetDaclAbs(ULONG64* sd, PVOID acl) {
+  UCHAR* b = (UCHAR*)sd;
+  *(USHORT*)(b + 2) = SE_DACL_PRESENT;
+  *(PVOID*)(b + 32) = acl;
+}
+
+static NTSTATUS BuildSectionSecurity(ULONG64* sdAbsQ, UCHAR* aclBuf, UCHAR* sidSys,
+                                     UCHAR* sidAdm, UCHAR* sdRel, PULONG relLen) {
+  UCHAR* sdAbs = (UCHAR*)sdAbsQ;
+  static const UCHAR ntAuth[6] = {0, 0, 0, 0, 0, 5}; // SECURITY_NT_AUTHORITY
+  RtlZeroMemory(sdAbs, SECURITY_DESCRIPTOR_MIN_LENGTH);
+  NTSTATUS st = RtlCreateSecurityDescriptor((PVOID)sdAbs, SECURITY_DESCRIPTOR_REVISION);
+  if (!NT_SUCCESS(st)) return st;
+  st = RtlCreateAcl((PVOID)aclBuf, 0x200, ACL_REVISION);
+  if (!NT_SUCCESS(st)) return st;
+
+  RtlZeroMemory(sidSys, 16);
+  RtlZeroMemory(sidAdm, 24);
+  RtlInitializeSid((PVOID)sidSys, (PISID_IDENTIFIER_AUTHORITY)ntAuth, 1);
+  *RtlSubAuthoritySid((PVOID)sidSys, 0) = 18; // SECURITY_LOCAL_SYSTEM_RID
+  RtlInitializeSid((PVOID)sidAdm, (PISID_IDENTIFIER_AUTHORITY)ntAuth, 2);
+  *RtlSubAuthoritySid((PVOID)sidAdm, 0) = 32;  // SECURITY_BUILTIN_DOMAIN_RID
+  *RtlSubAuthoritySid((PVOID)sidAdm, 1) = 544; // DOMAIN_ALIAS_RID_ADMINS
+
+  st = RtlAddAccessAllowedAce((PVOID)aclBuf, ACL_REVISION, GENERIC_ALL, (PVOID)sidSys);
+  if (!NT_SUCCESS(st)) return st;
+  st = RtlAddAccessAllowedAce((PVOID)aclBuf, ACL_REVISION, GENERIC_ALL, (PVOID)sidAdm);
+  if (!NT_SUCCESS(st)) return st;
+  SetDaclAbs(sdAbsQ, aclBuf);
+
+  *relLen = 0x200;
+  return RtlAbsoluteToSelfRelativeSD((PVOID)sdAbs, (PVOID)sdRel, relLen);
 }
 
 static NTSTATUS CreateSectionAndPublish(const WCHAR key[9]) {
@@ -387,28 +450,42 @@ static NTSTATUS CreateSectionAndPublish(const WCHAR key[9]) {
   for (int k = 0; key[k] != 0 && i < 62; ++k, ++i) full[i] = key[k];
   full[i] = 0;
   RtlInitUnicodeString(&name, full);
+
+  ULONG64 sdAbsQ[5]; // 40 B SECURITY_DESCRIPTOR, 8-aligned for pointer fields
+  UCHAR aclBuf[0x200];
+  UCHAR sidSys[16], sidAdm[24], sdRel[0x200];
+  ULONG sdRelLen = 0x200;
+  NTSTATUS st = BuildSectionSecurity(sdAbsQ, aclBuf, sidSys, sidAdm, sdRel, &sdRelLen);
+  if (!NT_SUCCESS(st)) return st;
+
   OBJECT_ATTRIBUTES oa;
-  InitializeObjectAttributes(&oa, &name, OBJ_CASE_INSENSITIVE, NULL, NULL);
+  InitializeObjectAttributes(&oa, &name, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE,
+                             NULL, NULL);
+  oa.SecurityDescriptor = sdRel;
   LARGE_INTEGER maxSize;
   maxSize.QuadPart = SHM_SIZE;
   HANDLE hSec = NULL;
-  NTSTATUS st = ZwCreateSection(&hSec, SECTION_ALL_ACCESS, &oa, &maxSize,
-                                PAGE_READWRITE, SEC_COMMIT, NULL);
+  st = ZwCreateSection(&hSec, SECTION_ALL_ACCESS, &oa, &maxSize,
+                       PAGE_READWRITE, SEC_COMMIT, NULL);
   if (!NT_SUCCESS(st)) return st;
   g_secHandle = hSec; // kept open for shutdown
+
   SIZE_T viewSize = SHM_SIZE;
   PVOID view = NULL;
   st = ZwMapViewOfSection(hSec, (HANDLE)-1, &view, 0, 0, NULL, &viewSize,
-                          ViewShare, 0, PAGE_READWRITE);
+                          ViewUnmap, 0, PAGE_READWRITE);
   if (!NT_SUCCESS(st)) return st;
   g_view = view;
   RtlZeroMemory(view, SHM_SIZE);
 
-  // Registry: HKLM\SYSTEM\NaCoreFilter { Key=magic, Shm=key }
+  // Registry: HKLM\SYSTEM\NaCoreFilter { Key=magic, Shm=key }.
+  // ZwCreateKey opens the existing key if a stale one survived a crash
+  // and the value writes below overwrite the stale contents.
   UNICODE_STRING regPath;
   RtlInitUnicodeString(&regPath, L"\\Registry\\Machine\\SYSTEM\\NaCoreFilter");
   OBJECT_ATTRIBUTES roa;
-  InitializeObjectAttributes(&roa, &regPath, OBJ_CASE_INSENSITIVE, NULL, NULL);
+  InitializeObjectAttributes(&roa, &regPath, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE,
+                             NULL, NULL);
   HANDLE hKey = NULL;
   st = ZwCreateKey(&hKey, KEY_ALL_ACCESS, &roa, 0, NULL, REG_OPTION_NON_VOLATILE, NULL);
   if (!NT_SUCCESS(st)) return st;
@@ -418,31 +495,41 @@ static NTSTATUS CreateSectionAndPublish(const WCHAR key[9]) {
   RtlInitUnicodeString(&vShm, L"Shm");
   ZwSetValueKey(hKey, &vKey, 0, REG_DWORD, &g_magic, sizeof(g_magic));
   ZwSetValueKey(hKey, &vShm, 0, REG_SZ, (PVOID)key, 9 * sizeof(WCHAR));
-  // Debug markers (parity with original; harmless).
-  const ULONG dbg[7] = {0xeeee0001,0xeeee0002,0xeeee0003,0xeeee0004,
-                        0xeeee0005,0xeeee0006,0xeeee0007};
-  const WCHAR* dbgNames[7] = {L"DbgSd",L"DbgAcl",L"DbgAce1",L"DbgAce2",
-                              L"DbgAce3",L"DbgDacl",L"DbgSection"};
-  for (int i = 0; i < 7; ++i) {
-    UNICODE_STRING n; RtlInitUnicodeString(&n, dbgNames[i]);
-    ZwSetValueKey(hKey, &n, 0, REG_DWORD, (PVOID)&dbg[i], sizeof(ULONG));
-  }
   return STATUS_SUCCESS;
 }
 
-NTSTATUS DriverEntry(PDRIVER_OBJECT drv, PUNICODE_STRING reg) {
-  UNREFERENCED_PARAMETER(drv);
-  UNREFERENCED_PARAMETER(reg);
-  // Magic + key from KUSER_SHARED_DATA tick ^ driver base ^ constant.
+// ---- Init system thread: ALL init + poll loop run here (System ctx) ----
+static VOID InitThread(PVOID ctx) {
+  UNREFERENCED_PARAMETER(ctx);
+  // Magic + key: KUSER_SHARED_DATA cookie ^ driver base ^ constant
+  // (parity with the original). The overlay reads the published Key.
   ULONG tick = *(volatile ULONG*)0xfffff78000000320ULL;
   ULONG base = (ULONG)((ULONG_PTR)DriverEntry >> 32) ^ (ULONG)(ULONG_PTR)DriverEntry;
   g_magic = tick ^ base ^ 0xc3a7f519UL;
   WCHAR key[9];
   Hex8(g_magic, key);
+
   NTSTATUS st = CreateSectionAndPublish(key);
-  if (!NT_SUCCESS(st)) return st;
-  st = PsCreateSystemThread(&g_thread, THREAD_ALL_ACCESS, NULL, NULL, NULL, Worker, NULL);
-  if (!NT_SUCCESS(st)) return st;
-  ZwClose(g_thread);
-  return STATUS_SUCCESS;
+  if (NT_SUCCESS(st)) {
+    WorkerLoop(); // polls until cmd 10; ends with the transport torn down
+    PsTerminateSystemThread(STATUS_SUCCESS);
+    return;
+  }
+  // Init failed (e.g. section name collision): leave no trace behind.
+  if (g_secHandle) { ZwClose(g_secHandle); g_secHandle = NULL; }
+  if (g_regKey) { ZwDeleteKey(g_regKey); ZwClose(g_regKey); g_regKey = NULL; }
+  PsTerminateSystemThread(st);
+}
+
+// ---- Entry: spawn the init thread and return success (like original) ----
+NTSTATUS DriverEntry(PDRIVER_OBJECT drv, PUNICODE_STRING reg) {
+  UNREFERENCED_PARAMETER(drv);
+  UNREFERENCED_PARAMETER(reg);
+  HANDLE h = NULL;
+  OBJECT_ATTRIBUTES oa;
+  InitializeObjectAttributes(&oa, NULL, OBJ_KERNEL_HANDLE, NULL, NULL);
+  NTSTATUS st = PsCreateSystemThread(&h, THREAD_ALL_ACCESS, &oa, NULL, NULL,
+                                     InitThread, NULL);
+  if (NT_SUCCESS(st)) ZwClose(h);
+  return 0; // the original always reports success from the entry
 }
