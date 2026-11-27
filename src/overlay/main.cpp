@@ -328,25 +328,37 @@ static void do_aim(const Settings& s, const Camera& cam, const std::vector<Entit
   SendInput(1, &in, sizeof(in));
 }
 
+// ---------------------------------------------------------------- attach
+static bool g_chain_ok = false;
+
+// Full kernel heap scan for the Game instance (validated by klass
+// headers on every chain hop). Pages the scan until found or the heap
+// is exhausted. Used at attach AND to reconnect after loading screens
+// (lobby<->match) recreate the object graph - no manual restart ever.
+static uint64_t find_game(IMemory& mem, uint32_t pid, const uint64_t* kp) {
+  uint64_t resume = 0;
+  while (true) {
+    std::vector<uint64_t> cands;
+    if (!mem.scan(pid, kp[0], resume, 0x100, cands)) return 0;
+    for (uint64_t cand : cands) {
+      Chain c;
+      if (!resolve_chain(mem, pid, cand, c)) continue;
+      uint64_t h = 0;
+      if (!read_u64(mem, pid, c.game_model, h) || h != kp[1]) continue;
+      if (!read_u64(mem, pid, c.battle, h) || h != kp[2]) continue;
+      if (!read_u64(mem, pid, c.entities, h) || h != kp[3]) continue;
+      if (!read_u64(mem, pid, c.world, h) || h != kp[4]) continue;
+      if (!read_u64(mem, pid, c.camera, h) || h != kp[5]) continue;
+      return cand;
+    }
+    if (!resume) return 0;
+  }
+}
+
 // ---------------------------------------------------------------- main
 int main() {
   std::printf("[NZL Studio overlay v2] INSERT=menu, END=exit, hold aim_key to aim.\n");
-  uint32_t pid = find_pid(L"ROB RUN.exe");
-  if (!pid) { std::printf("[NZL] game not running.\n"); return 1; }
-
-  g_mem = make_driver_memory();
-  if (!g_mem) {
-    std::printf("[NZL] driver NOT loaded (run NZL-LoadDriver.ps1 first).\n");
-    return 4;
-  }
-  QueryResult probe{};
-  if (!g_mem->query_vm(pid, 0x10000, probe)) {
-    std::printf("[NZL] driver NOT loaded (run NZL-LoadDriver.ps1 first).\n");
-    delete g_mem; g_mem = nullptr;
-    return 4;
-  }
-  IMemory& mem = *g_mem;
-  std::printf("[NZL] pid=%lu transport OK. Finding GameAssembly...\n", (unsigned long)pid);
+  std::printf("[NZL] auto-attach: waits for driver + game, reconnects across loading screens.\n");
 
   // Declared before the first goto (C++ goto cannot bypass inits).
   uint64_t klassPtr[6] = {0};
@@ -354,8 +366,39 @@ int main() {
   WNDCLASSW wc{};
   HWND hwnd = nullptr;
 
-  uint64_t ga = find_game_assembly(mem, pid);
-  if (!ga) { std::printf("[NZL] GameAssembly not found.\n"); goto fail; }
+  // -- 1. game process (NZL-Launch.ps1 starts it, or start it yourself) --
+  uint32_t pid = 0;
+  for (;;) {
+    pid = find_pid(L"ROB RUN.exe");
+    if (pid) break;
+    std::printf("[NZL] waiting for ROB RUN.exe (start the game or run NZL-Launch.ps1)...\n");
+    Sleep(2000);
+  }
+  std::printf("[NZL] game pid=%lu\n", (unsigned long)pid);
+
+  // -- 2. driver transport (NZL-LoadDriver.ps1 loads it) --
+  for (;;) {
+    if (!g_mem) g_mem = make_driver_memory();
+    if (g_mem) {
+      QueryResult probe{};
+      if (g_mem->query_vm(pid, 0x10000, probe)) break;
+      delete g_mem;
+      g_mem = nullptr;
+    }
+    std::printf("[NZL] waiting for driver (run NZL-LoadDriver.ps1 as admin)...\n");
+    Sleep(2000);
+  }
+  IMemory& mem = *g_mem;
+  std::printf("[NZL] transport OK. Finding GameAssembly...\n");
+
+  // -- 3. GameAssembly module --
+  uint64_t ga = 0;
+  while (!(ga = find_game_assembly(mem, pid))) {
+    std::printf("[NZL] waiting for GameAssembly.dll...\n");
+    Sleep(2000);
+  }
+
+  // -- 4. klass RVAs (build fingerprint; hard-fail only on mismatch) --
   {
     struct K { uint64_t rva; const char* name; };
     const K klasses[] = {
@@ -364,45 +407,29 @@ int main() {
       {kKlassWorldEntities, "WorldEntitiesModel"}, {kKlassBattleCamera, "BattleCameraModel"},
     };
     for (int i = 0; i < 6; ++i) {
-      if (!validate_klass(mem, pid, ga, klasses[i].rva, klasses[i].name)) {
-        std::printf("[NZL] klass %s validation FAILED. Be in menu/match.\n", klasses[i].name);
+      bool ok = false;
+      for (int tries = 0; tries < 15; ++tries) {
+        if (validate_klass(mem, pid, ga, klasses[i].rva, klasses[i].name)) { ok = true; break; }
+        Sleep(1000);
+      }
+      if (!ok) {
+        std::printf("[NZL] klass %s validation FAILED - game build changed? See tools/OFFSETS.md.\n",
+                    klasses[i].name);
         goto fail;
       }
       mem.read(pid, ga + klasses[i].rva, &klassPtr[i], 8);
     }
   }
-  std::printf("[NZL] classes OK. Kernel-side heap scan for Game...\n");
+  std::printf("[NZL] classes OK.\n");
 
-  {
-    uint64_t resume = 0;
-    ULONGLONG t0 = GetTickCount64();
-    while (true) {
-      std::vector<uint64_t> cands;
-      if (!mem.scan(pid, klassPtr[0], resume, 0x100, cands)) break;
-      for (uint64_t cand : cands) {
-        Chain c;
-        if (!resolve_chain(mem, pid, cand, c)) continue;
-        uint64_t h = 0;
-        if (!read_u64(mem, pid, c.game_model, h) || h != klassPtr[1]) continue;
-        if (!read_u64(mem, pid, c.battle, h) || h != klassPtr[2]) continue;
-        if (!read_u64(mem, pid, c.entities, h) || h != klassPtr[3]) continue;
-        if (!read_u64(mem, pid, c.world, h) || h != klassPtr[4]) continue;
-        if (!read_u64(mem, pid, c.camera, h) || h != klassPtr[5]) continue;
-        game = cand;
-        break;
-      }
-      if (game || !resume) break;
-      std::printf("[NZL] scan resume=0x%llx candidates=%zu +%llums\n",
-                  (unsigned long long)resume, cands.size(),
-                  (unsigned long long)(GetTickCount64() - t0));
-    }
-    if (!game) {
-      std::printf("[NZL] Game not found. Be in a match.\n");
-      goto fail;
-    }
-    std::printf("[NZL] Game=0x%llx in %llums (kernel scan)\n",
-                (unsigned long long)game, (unsigned long long)(GetTickCount64() - t0));
+  // -- 5. Game instance (appears in lobby/match) --
+  for (;;) {
+    game = find_game(mem, pid, klassPtr);
+    if (game) break;
+    std::printf("[NZL] waiting for game session (enter lobby or match)...\n");
+    Sleep(1500);
   }
+  std::printf("[NZL] Game=0x%llx (kernel scan)\n", (unsigned long long)game);
 
   std::printf("[NZL] chain OK.\n");
   if (kOffCharStats == kUnknown)
@@ -434,6 +461,8 @@ int main() {
     uint64_t sticky = 0;
     ULONGLONG tLastAlive = GetTickCount64();
     ULONGLONG tLastFps = GetTickCount64();
+    ULONGLONG tRescan = 0;
+    int chain_fails = 0;
     int fps = 0, fpsShown = 0;
     bool warnedLootFilter = false;
 
@@ -488,20 +517,28 @@ int main() {
       }
 
       // ---- Full per-frame reading (never hover-dependent) ----
-      if (!resolve_chain(mem, pid, game, chain)) {
-        // Game pointer moved (match restart) — re-validate once a second.
-        static ULONGLONG tRescan = 0;
-        if (tFrame - tRescan > 1000) {
+      if (resolve_chain(mem, pid, game, chain)) {
+        g_chain_ok = true;
+        chain_fails = 0;
+      } else {
+        // Loading screens (lobby<->match) tear the object graph down and
+        // rebuild it. Ride them out: ignore transient read hiccups for a
+        // few frames, then re-pin the Game instance with a full kernel
+        // scan. The overlay never needs a manual restart.
+        g_chain_ok = false;
+        if (++chain_fails > 30 && tFrame - tRescan > 2000) {
           tRescan = tFrame;
-          uint64_t resume = 0;
-          std::vector<uint64_t> cands;
-          if (mem.scan(pid, klassPtr[0], resume, 0x100, cands)) {
-            for (uint64_t cand : cands) {
-              Chain c;
-              if (!resolve_chain(mem, pid, cand, c)) continue;
-              game = cand; chain = c;
-              break;
+          chain_fails = 0;
+          std::printf("[NZL] session reloading - rescanning for Game...\n");
+          uint64_t g2 = find_game(mem, pid, klassPtr);
+          if (g2) {
+            game = g2;
+            if (resolve_chain(mem, pid, game, chain)) {
+              g_chain_ok = true;
+              std::printf("[NZL] re-attached to Game=0x%llx\n", (unsigned long long)game);
             }
+          } else {
+            std::printf("[NZL] game session not ready yet - will retry.\n");
           }
         }
       }
@@ -618,8 +655,9 @@ int main() {
           }
         }
       } else {
-        draw_text(memDc, 12, 40, RGB(255, 120, 120),
-                  "[NZL] camera read failed - projection paused");
+        draw_text(memDc, 12, 40, RGB(255, 160, 120),
+                  g_chain_ok ? "[NZL] camera read failed - projection paused"
+                             : "[NZL] reconnecting to game session (loading screen)... ESP will return");
       }
 
       // Radar (top-right).

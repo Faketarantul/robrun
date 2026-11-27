@@ -40,3 +40,4 @@ Write-Host "[NZL] mapping driver.sys via kdmapper..."
 & $kd $drv
 if ($LASTEXITCODE -ne 0) { Write-Host "[NZL] kdmapper failed ($LASTEXITCODE)." -ForegroundColor Red; exit 3 }
 Write-Host "[NZL] driver loaded. Launch ROB RUN, then run nzl_overlay.exe."
+exit 0
