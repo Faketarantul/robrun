@@ -21,18 +21,64 @@ class DriverMemory : public IMemory {
   DriverMemory() { InitializeCriticalSection(&cs_); }
   ~DriverMemory() override { detach(); DeleteCriticalSection(&cs_); }
 
+  // Local session cache (%TEMP%\nzl.session) - survives overlay restarts
+  // after the driver's registry key was removed. Format: name\nmagic\n.
+  static void cache_path(WCHAR* out, size_t cap) {
+    WCHAR tmp[MAX_PATH];
+    GetTempPathW(MAX_PATH, tmp);
+    swprintf_s(out, cap, L"%snzl.session", tmp);
+  }
+  static void write_cache(const WCHAR* shm, DWORD magic) {
+    WCHAR p[MAX_PATH + 16];
+    cache_path(p, MAX_PATH + 16);
+    FILE* f = _wfopen(p, L"w");
+    if (!f) return;
+    fwprintf(f, L"%s\n%lu\n", shm, (unsigned long)magic);
+    fclose(f);
+  }
+  static bool read_cache(WCHAR* shm, DWORD& magic) {
+    WCHAR p[MAX_PATH + 16];
+    cache_path(p, MAX_PATH + 16);
+    FILE* f = _wfopen(p, L"r");
+    if (!f) return false;
+    unsigned long m = 0;
+    bool ok = fwscanf(f, L"%31ls\n%lu", shm, &m) == 2 && shm[0] != 0;
+    fclose(f);
+    magic = (DWORD)m;
+    return ok;
+  }
+  static void del_cache() {
+    WCHAR p[MAX_PATH + 16];
+    cache_path(p, MAX_PATH + 16);
+    DeleteFileW(p);
+  }
+
   bool attach() {
     timeBeginPeriod(1);
+    DWORD magic = 0;
+    WCHAR shm[32] = {0};
+    bool got = false;
+    // 1) Registry (fresh driver load). The fixed-name key is a static
+    // signature - once we hold the names we cache them locally and drop
+    // the key (same idea as the reference's %TEMP%\focus.key).
     HKEY h = NULL;
     if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SYSTEM\\NaCoreFilter",
-                      0, KEY_READ, &h) != ERROR_SUCCESS) return false;
-    DWORD magic = 0, sz = sizeof(magic);
-    WCHAR shm[32] = {0};
-    DWORD shmSz = sizeof(shm);
-    LSTATUS s1 = RegQueryValueExW(h, L"Key", NULL, NULL, (BYTE*)&magic, &sz);
-    LSTATUS s2 = RegQueryValueExW(h, L"Shm", NULL, NULL, (BYTE*)shm, &shmSz);
-    RegCloseKey(h);
-    if (s1 != ERROR_SUCCESS || s2 != ERROR_SUCCESS || shm[0] == 0) return false;
+                      0, KEY_READ, &h) == ERROR_SUCCESS) {
+      DWORD sz = sizeof(magic);
+      DWORD shmSz = sizeof(shm);
+      LSTATUS s1 = RegQueryValueExW(h, L"Key", NULL, NULL, (BYTE*)&magic, &sz);
+      LSTATUS s2 = RegQueryValueExW(h, L"Shm", NULL, NULL, (BYTE*)shm, &shmSz);
+      RegCloseKey(h);
+      if (s1 == ERROR_SUCCESS && s2 == ERROR_SUCCESS && shm[0] != 0) {
+        got = true;
+        write_cache(shm, magic);
+        RegDeleteTreeW(HKEY_LOCAL_MACHINE, L"SYSTEM\\NaCoreFilter");
+      }
+    }
+    // 2) Local cache (overlay restarted after the key was removed).
+    if (!got) {
+      if (!read_cache(shm, magic)) return false;
+    }
     magic_ = magic;
     WCHAR full[64];
     swprintf_s(full, L"Global\\%s", shm);
@@ -130,6 +176,7 @@ class DriverMemory : public IMemory {
     }
     // Driver has unmapped its view; drop ours.
     detach();
+    del_cache(); // session is gone with the driver
   }
 
  private:

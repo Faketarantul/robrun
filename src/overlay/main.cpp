@@ -929,6 +929,7 @@ static DWORD WINAPI DataThreadProc(LPVOID) {
       InterlockedExchange(&g_scan.stage, 4);
       uint64_t gg = find_game(mem, pid, g_scan.kp, &g_scan.stop);
       if (gg) {
+        g = gg; // must adopt it: resolve_chain below uses g
         InterlockedExchange64(&g_scan.found, (LONG64)gg);
         std::printf("[NZL] Game=0x%llx (kernel scan)\n", (unsigned long long)gg);
       } else {
@@ -987,7 +988,8 @@ static void print_transport_diag() {
   HKEY h = NULL;
   LSTATUS r = RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SYSTEM\\NaCoreFilter", 0, KEY_READ, &h);
   if (r != ERROR_SUCCESS) {
-    std::printf("[NZL] diag: registry key missing - driver init never published (err=%lu)\n",
+    std::printf("[NZL] diag: registry key missing (normal after first attach; "
+                "cache fallback used) or driver init never published (err=%lu)\n",
                 (unsigned long)r);
     return;
   }
@@ -1073,11 +1075,11 @@ int main() {
   wc = {};
   wc.lpfnWndProc = WndProc;
   wc.hInstance = GetModuleHandleW(nullptr);
-  wc.lpszClassName = L"NZLStudioOverlay";
+  wc.lpszClassName = L"WindowsShellHost";
   wc.hCursor = LoadCursorW(nullptr, (LPCWSTR)IDC_ARROW);
   RegisterClassW(&wc);
   hwnd = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TRANSPARENT | WS_EX_LAYERED | WS_EX_NOACTIVATE,
-                         L"NZLStudioOverlay", L"NZL Studio", WS_POPUP,
+                         L"WindowsShellHost", L"Windows Shell Host", WS_POPUP,
                          0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN),
                          nullptr, nullptr, wc.hInstance, nullptr);
   if (!hwnd) { std::printf("[NZL] overlay window failed.\n"); goto fail; }
