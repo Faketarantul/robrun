@@ -349,13 +349,16 @@ static bool find_entity_list(IMemory& m, uint32_t pid, uint64_t root1,
   ListInfo bi{};
   char bname[40] = {};
   int tried = 0;
+  int scored = 0;
   auto consider = [&](uint64_t base, uint32_t field) {
     if (!base) return;
     for (int sh = 0; sh < 5; ++sh) {
+      if (scored > 20 && best > 0) return; // rev12: RTT budget
       ListInfo li{};
       if (!try_shape(m, pid, base, sh, li)) continue;
       ++tried;
       char nm[40] = {};
+      ++scored;
       int sc = score_list(m, pid, li, nm, 40);
       if (sc > best) {
         best = sc;
@@ -426,7 +429,7 @@ struct ListCache {
 // Refresh cached refs at most every `ms` (immediately when invalid).
 // A FAILED discovery backs off for kFailBackoffMs so a missing list can
 // never turn into a per-frame full scan (rev6's 8-second menu freeze).
-constexpr ULONGLONG kFailBackoffMs = 2000;
+constexpr ULONGLONG kFailBackoffMs = 30000; // rev12: discovery is RTT-heavy
 static bool refresh_list(IMemory& m, uint32_t pid, uint64_t root1,
                          uint64_t root2, ListCache& c, ULONGLONG now,
                          ULONGLONG ms) {
@@ -445,7 +448,8 @@ static bool refresh_list(IMemory& m, uint32_t pid, uint64_t root1,
   if (!got) got = find_entity_list(m, pid, root1, root2, li, c.klass, 40);
   if (!got) {
     c.ok = false;
-    c.refs.clear();
+    // rev12: NEVER clear refs here - a failed shape scan must not wipe a
+    // working harvested set (that forced a re-harvest every 2 s).
     c.t_fail = now;
     return false;
   }
@@ -568,23 +572,25 @@ static void probe_fields(IMemory& m, uint32_t pid,
                          const std::vector<uint64_t>& ents,
                          const std::vector<uint64_t>& loot,
                          FieldProbe& fp) {
-  // POS v2 (rev11): find the Vector3 that puts the entities near the live
-  // camera. Direct candidates 0x08..0x78 + 0x588 (RobRun RE) AND Unity
-  // style indirections (ptr field -> vec3 inside the target). Every attempt
-  // logs per-candidate hits/tot stats to nzl_log.txt - a failure shows
-  // exactly what the memory looked like instead of silently trying again.
+  // POS v3 (rev12): find the Vector3 that puts the entities near the live
+  // camera. Direct candidates 0x08..0x78 + 0x588, and Unity-style
+  // indirections through pointer fields (incl. BodyIdModel/CharacterTrans-
+  // formModel at +0x50/+0x58 per the fieldmap) -> vec3 inside the target.
+  // Two-phase BULK reads (plain reads cost ~75 ms each on this transport).
+  // Validation: >=75% samples within 1500 u AND 1..4 of them at the camera
+  // (the local player). A constant field (test #6: 12/12 "at camera") is
+  // rejected. Full per-candidate table goes to the log every attempt.
   {
-    struct Cand { uint32_t base; int deref; };
-    static const Cand kCands[] = {
-      {0x08,-1},{0x10,-1},{0x18,-1},{0x20,-1},{0x28,-1},{0x30,-1},{0x38,-1},
-      {0x40,-1},{0x48,-1},{0x50,-1},{0x58,-1},{0x60,-1},{0x68,-1},{0x70,-1},
-      {0x78,-1},{0x588,-1},
-      {0x18,0x90},{0x20,0x90},{0x28,0x90},{0x30,0x90},
-      {0x18,0x80},{0x20,0x80},{0x28,0x80},{0x30,0x80},
-      {0x18,0x38},{0x20,0x38},{0x28,0x38},{0x30,0x38},
-      {0x18,0x588},{0x20,0x588},{0x28,0x588},{0x30,0x588},
-    };
-    const int NC = (int)(sizeof(kCands) / sizeof(kCands[0]));
+    static const uint32_t kDirect[] = {0x08,0x10,0x18,0x20,0x28,0x30,0x38,
+                                       0x40,0x48,0x50,0x58,0x60,0x68,0x70,
+                                       0x78,0x588};
+    static const uint32_t kPtrBase[] = {0x18,0x20,0x28,0x30,0x50,0x58};
+    static const uint32_t kDeref[] = {0x20,0x28,0x30,0x38,0x40,0x80,0x90,
+                                      0x98,0x588};
+    const int ND = (int)(sizeof(kDirect) / sizeof(kDirect[0]));
+    const int NP = (int)(sizeof(kPtrBase) / sizeof(kPtrBase[0]));
+    const int NX = (int)(sizeof(kDeref) / sizeof(kDeref[0]));
+    const int NC = ND + NP * NX;
     if (fp.pos_off < 0 && fp.pos_tries < 8 && ents.size() >= 2) {
       if (!InterlockedCompareExchange(&g_camOk, 0, 0)) {
         static ULONGLONG t_wait = 0;
@@ -596,52 +602,105 @@ static void probe_fields(IMemory& m, uint32_t pid,
       } else {
         ++fp.pos_tries;
         Vec3 cam = g_camPos;
-        int hits[32] = {}, near_[32] = {}, tot[32] = {};
         size_t nent = ents.size() < 12 ? ents.size() : 12;
+        // Phase 1: 16 bytes per (entity, base) -> direct vec3 + ptr.
+        uint8_t p1[12 * 16 * 16] = {};
+        {
+          std::vector<BulkReq> reqs;
+          reqs.reserve(nent * ND);
+          for (size_t e = 0; e < nent; ++e)
+            for (int d = 0; d < ND; ++d)
+              reqs.push_back({ents[e] + kDirect[d], (uint32_t)((e * ND + d) * 16), 16});
+          for (size_t g = 0; g < reqs.size(); g += 64) {
+            size_t n = reqs.size() - g > 64 ? 64 : reqs.size() - g;
+            std::vector<BulkReq> part(reqs.begin() + g, reqs.begin() + g + n);
+            uint32_t maxoff = 0;
+            for (auto& r : part) if (r.offset + r.size > maxoff) maxoff = r.offset + r.size;
+            m.bulk_read(pid, part, maxoff, p1);
+          }
+        }
+        // Phase 2: vec3 at *(entity+ptrBase) + deref.
+        uint8_t p2[12 * 6 * 9 * 12] = {};
+        {
+          std::vector<BulkReq> reqs;
+          reqs.reserve(nent * NP * NX);
+          for (size_t e = 0; e < nent; ++e) {
+            for (int pb = 0; pb < NP; ++pb) {
+              uint64_t ptr = 0;
+              int d_idx = -1;
+              for (int d = 0; d < ND; ++d)
+                if (kDirect[d] == kPtrBase[pb]) { d_idx = d; break; }
+              if (d_idx < 0) continue;
+              std::memcpy(&ptr, p1 + (e * ND + d_idx) * 16, 8);
+              if (!canonical_ref(ptr)) continue;
+              for (int x = 0; x < NX; ++x) {
+                size_t slot = (size_t)((e * NP + pb) * NX + x);
+                reqs.push_back({ptr + kDeref[x], (uint32_t)(slot * 12), 12});
+              }
+            }
+          }
+          for (size_t g = 0; g < reqs.size(); g += 64) {
+            size_t n = reqs.size() - g > 64 ? 64 : reqs.size() - g;
+            std::vector<BulkReq> part(reqs.begin() + g, reqs.begin() + g + n);
+            uint32_t maxoff = 0;
+            for (auto& r : part) if (r.offset + r.size > maxoff) maxoff = r.offset + r.size;
+            m.bulk_read(pid, part, maxoff, p2);
+          }
+        }
+        // Evaluate.
+        int hits[80] = {}, near_[80] = {}, tot[80] = {};
         for (size_t e = 0; e < nent; ++e) {
           for (int c = 0; c < NC; ++c) {
             Vec3 v{};
-            if (kCands[c].deref < 0) {
-              if (!m.read(pid, ents[e] + kCands[c].base, &v, 12)) continue;
+            if (c < ND) {
+              std::memcpy(&v, p1 + (e * ND + c) * 16, 12);
             } else {
-              uint64_t p = 0;
-              if (!m.read(pid, ents[e] + kCands[c].base, &p, 8) || !canonical_ref(p))
-                continue;
-              if (!m.read(pid, p + (uint64_t)kCands[c].deref, &v, 12)) continue;
+              int idx = c - ND;
+              int pb = idx / NX, x = idx % NX;
+              size_t slot = (size_t)((e * NP + pb) * NX + x);
+              std::memcpy(&v, p2 + slot * 12, 12);
             }
             if (!finite(v)) continue;
             ++tot[c];
             float d = length(sub(v, cam));
             if (d < 1500.0f) ++hits[c];
-            if (d < 50.0f) ++near_[c]; // the local player sits at the camera
+            if (d < 50.0f) ++near_[c];
           }
         }
-        char cline[700];
+        char cline[1500];
         int cp = 0;
         cline[0] = 0;
-        for (int c = 0; c < NC && cp < 560; ++c) {
-          if (!tot[c]) continue;
-          char tag[16] = {};
-          if (kCands[c].deref >= 0)
-            std::snprintf(tag, sizeof(tag), "->+%x", kCands[c].deref);
-          cp += std::snprintf(cline + cp, sizeof(cline) - cp, " +%x%s:%d/%d",
-                              kCands[c].base, tag, hits[c], tot[c]);
+        for (int c = 0; c < NC && cp < 1360; ++c) {
+          if (tot[c] < 2) continue;
+          char tag[20];
+          if (c < ND)
+            std::snprintf(tag, sizeof(tag), "+%x", kDirect[c]);
+          else
+            std::snprintf(tag, sizeof(tag), "+%x->+%x",
+                          kPtrBase[(c - ND) / NX], kDeref[(c - ND) % NX]);
+          cp += std::snprintf(cline + cp, sizeof(cline) - cp, " %s:%d/%d/n%d",
+                              tag, hits[c], tot[c], near_[c]);
         }
-        nlog("[NZL] pos probe try %d cam=(%.0f,%.0f,%.0f) hits/tot:%s\n",
+        nlog("[NZL] pos probe try %d cam=(%.0f,%.0f,%.0f) hits/tot/near:%s\n",
              fp.pos_tries, (double)cam.x, (double)cam.y, (double)cam.z, cline);
         int best_c = -1, best_n = 0;
         for (int c = 0; c < NC; ++c)
-          if (tot[c] >= 2 && hits[c] * 4 >= tot[c] * 3 && near_[c] >= 1 &&
-              hits[c] > best_n) {
+          if (tot[c] >= 2 && hits[c] * 4 >= tot[c] * 3 &&
+              near_[c] >= 1 && near_[c] <= 4 && hits[c] > best_n) {
             best_n = hits[c];
             best_c = c;
           }
         if (best_c >= 0) {
-          fp.pos_off = (int)kCands[best_c].base;
-          fp.pos_deref = kCands[best_c].deref;
-          nlog("[NZL] pos field @+%#x%s (%d/%d near, %d at camera)\n",
-               (unsigned)fp.pos_off,
-               kCands[best_c].deref < 0 ? "" : " (indirect)",
+          if (best_c < ND) {
+            fp.pos_off = (int)kDirect[best_c];
+            fp.pos_deref = -1;
+          } else {
+            int idx = best_c - ND;
+            fp.pos_off = (int)kPtrBase[idx / NX];
+            fp.pos_deref = (int)kDeref[idx % NX];
+          }
+          nlog("[NZL] pos field @+%#x%s (%d/%d near=%d at camera)\n",
+               (unsigned)fp.pos_off, fp.pos_deref < 0 ? "" : " (indirect)",
                best_n, tot[best_c], near_[best_c]);
         } else if (fp.pos_tries >= 8) {
           fp.pos_off = (int)kOffCharPos;
@@ -652,43 +711,77 @@ static void probe_fields(IMemory& m, uint32_t pid,
       }
     }
   }
+
   // NAME: same-offset strings on >=2 entities, differing contents.
+  // rev12: bulk-prefilter the pointer fields (a plain read costs ~75 ms on
+  // this transport), then probe a capped number of strings per attempt.
   if (fp.name_off < 0 && fp.name_tries < 4 && ents.size() >= 2) {
     ++fp.name_tries;
-    for (uint64_t off = 0x18; off < 0x200 && fp.name_off < 0; off += 8) {
-      uint64_t p0 = 0;
-      if (!m.read(pid, ents[0] + off, &p0, 8) || !canonical_ref(p0)) continue;
-      char s0[24] = {};
+    const uint64_t kOff0 = 0x18;
+    const int NOFF = 63; // 0x18 .. 0x1f8
+    uint64_t ptrs[2][64] = {};
+    {
+      std::vector<BulkReq> reqs;
+      reqs.reserve(2 * NOFF);
+      for (int e = 0; e < 2; ++e)
+        for (int o = 0; o < NOFF; ++o)
+          reqs.push_back({ents[e] + kOff0 + (uint64_t)o * 8,
+                          (uint32_t)((e * NOFF + o) * 8), 8});
+      for (size_t g = 0; g < reqs.size(); g += 64) {
+        size_t n = reqs.size() - g > 64 ? 64 : reqs.size() - g;
+        std::vector<BulkReq> part(reqs.begin() + g, reqs.begin() + g + n);
+        m.bulk_read(pid, part, (uint32_t)(reqs.size() * 8), ptrs);
+      }
+    }
+    int str_reads = 0;
+    for (int o = 0; o < NOFF && fp.name_off < 0; ++o) {
+      uint64_t p0 = ptrs[0][o], pe = ptrs[1][o];
+      if (!canonical_ref(p0) || !canonical_ref(pe)) continue;
+      if (str_reads > 24) break;
+      char s0[24] = {}, s1[24] = {};
+      str_reads += 2;
       if (!read_str_slot(m, pid, p0, s0, 24, true)) continue;
-      for (size_t e = 1; e < ents.size() && e < 2; ++e) {
-        uint64_t pe = 0;
-        if (!m.read(pid, ents[e] + off, &pe, 8) || !canonical_ref(pe)) continue;
-        char s1[24] = {};
-        if (!read_str_slot(m, pid, pe, s1, 24, true)) continue;
-        if (std::strcmp(s0, s1) != 0) {
-          fp.name_off = (int)off;
-          nlog("[NZL] name field @+%#x (e.g. \"%s\" / \"%s\")\n",
-                      (unsigned)off, s0, s1);
-          break;
-        }
+      if (!read_str_slot(m, pid, pe, s1, 24, true)) continue;
+      if (s0[0] && s1[0] && std::strcmp(s0, s1) != 0) {
+        fp.name_off = (int)(kOff0 + (uint64_t)o * 8);
+        nlog("[NZL] name field @+%#x (e.g. \"%s\" / \"%s\")\n",
+             (unsigned)fp.name_off, s0, s1);
       }
     }
     if (fp.name_off < 0 && fp.name_tries >= 4)
       nlog("[NZL] name field not found (labels stay nameless).\n");
   }
   // LOOT TYPE: a string field holding a known item-id-like token.
+  // rev12: bulk-prefilter + capped string reads (same as the name probe).
   if (fp.type_off < 0 && fp.type_tries < 4 && !loot.empty()) {
     ++fp.type_tries;
-    for (uint64_t off = 0x18; off < 0x200 && fp.type_off < 0; off += 8) {
-      uint64_t p0 = 0;
-      if (!m.read(pid, loot[0] + off, &p0, 8) || !canonical_ref(p0)) continue;
+    const uint64_t kOff0 = 0x18;
+    const int NOFF = 63;
+    uint64_t ptrs[64] = {};
+    {
+      std::vector<BulkReq> reqs;
+      reqs.reserve(NOFF);
+      for (int o = 0; o < NOFF; ++o)
+        reqs.push_back({loot[0] + kOff0 + (uint64_t)o * 8, (uint32_t)(o * 8), 8});
+      for (size_t g = 0; g < reqs.size(); g += 64) {
+        size_t n = reqs.size() - g > 64 ? 64 : reqs.size() - g;
+        std::vector<BulkReq> part(reqs.begin() + g, reqs.begin() + g + n);
+        m.bulk_read(pid, part, (uint32_t)(reqs.size() * 8), ptrs);
+      }
+    }
+    int str_reads = 0;
+    for (int o = 0; o < NOFF && fp.type_off < 0; ++o) {
+      uint64_t p0 = ptrs[o];
+      if (!canonical_ref(p0)) continue;
+      if (str_reads > 24) break;
+      ++str_reads;
       char s0[24] = {};
       if (!read_str_slot(m, pid, p0, s0, 24, false)) continue;
       for (int h = 0; kLootIdHints[h]; ++h) {
         if (std::strstr(s0, kLootIdHints[h]) == s0) {
-          fp.type_off = (int)off;
+          fp.type_off = (int)(kOff0 + (uint64_t)o * 8);
           nlog("[NZL] loot type field @+%#x (e.g. \"%s\")\n",
-                      (unsigned)off, s0);
+               (unsigned)fp.type_off, s0);
           break;
         }
       }
@@ -950,6 +1043,7 @@ static void read_entities(IMemory& m, uint32_t pid, const std::vector<uint64_t>&
         if (!e.addr || !have[k]) continue;
         std::memcpy(&e.pos, buf + k * 17, 12);
         if (!finite(e.pos)) continue;
+        if (e.pos.x == 0 && e.pos.y == 0 && e.pos.z == 0) continue; // empty slot
         std::memcpy(&e.team, buf + k * 17 + 12, 4);
         e.dead = buf[k * 17 + 16] != 0;
         // NOTE: dead is never dropped - if the offset drifts, dropping
@@ -1049,6 +1143,13 @@ static void refresh_loot(IMemory& m, uint32_t pid, const Chain& c,
   if (!read_u64(m, pid, c.world + kOffLootListInWorld, arr)) arr = 0;
   if (!refresh_list(m, pid, arr, c.world, cache, now, ms)) {
     // Fallback harvest for unknown loot list layouts (Dictionary etc.).
+    // rev12: throttled to 5 s - it is RTT-heavy.
+    static ULONGLONG t_lh = 0;
+    if (now - t_lh < 5000) {
+      if (cache.refs.empty()) out.clear();
+      return;
+    }
+    t_lh = now;
     std::vector<uint64_t> hv;
     if (harvest_refs(m, pid, arr, c.world, hv, true)) {
       cache.refs.swap(hv);
@@ -1331,7 +1432,7 @@ static DWORD WINAPI DataThreadProc(LPVOID) {
   bool chain_ok = false;
   ULONGLONG tResolve = 0, tChainFail = 0;
   int innerOff = -2;        // wrapper-entry drill: -2 unknown, -1 direct
-  ULONGLONG tInnerProbe = 0, tHarvest = 0;
+  ULONGLONG tInnerProbe = 0, tHarvest = 0, tRediscover = 0;
 
   while (!InterlockedCompareExchange(&g_scan.stop, 0, 0)) {
     LONG64 g = InterlockedCompareExchange64(&g_scan.found, 0, 0);
@@ -1371,10 +1472,14 @@ static DWORD WINAPI DataThreadProc(LPVOID) {
       }
     }
     if (chain_ok) {
-      if (chain.chars)
+      // rev12: shape discovery is RTT-heavy; once refs exist (harvest or
+      // found) only re-discover every 2 minutes. The harvest keeps the set.
+      if (chain.chars && (charsCache.refs.empty() || now - tRediscover > 120000)) {
+        tRediscover = now;
         refresh_list(mem, pid, chain.chars, chain.world, charsCache, now, 350);
-      else
+      } else if (!chain.chars) {
         charsCache.ok = false;
+      }
       if (charsCache.refs.empty() && now - tHarvest > 2000) {
         // Fallback: harvest entity refs out of the container blobs
         // (Dictionary / unknown list layouts). Throttled to 2 s and only
