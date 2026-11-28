@@ -34,6 +34,58 @@ static Menu g_menu;
 static Settings g_settings;
 static IMemory* g_mem = nullptr;
 
+// ---- persistent log (rev11): every diagnostic line goes to the console
+// AND to nzl_log.txt next to the exe (%TEMP% fallback), timestamped and
+// flushed immediately so a crash still leaves a usable trail.
+static FILE* g_log = nullptr;
+static wchar_t g_logPath[MAX_PATH] = {};
+static CRITICAL_SECTION g_logCs;
+static bool g_logReady = false;
+static void log_open() {
+  GetModuleFileNameW(nullptr, g_logPath, MAX_PATH);
+  wchar_t* slash = wcsrchr(g_logPath, L'\\');
+  if (slash) *(slash + 1) = 0;
+  swprintf_s(g_logPath + wcslen(g_logPath), MAX_PATH - wcslen(g_logPath),
+             L"nzl_log.txt");
+  _wfopen_s(&g_log, g_logPath, L"w");
+  if (!g_log) {
+    wchar_t tmp[MAX_PATH] = {};
+    GetTempPathW(MAX_PATH, tmp);
+    swprintf_s(g_logPath, MAX_PATH, L"%snzl_log.txt", tmp);
+    _wfopen_s(&g_log, g_logPath, L"w");
+  }
+  InitializeCriticalSection(&g_logCs);
+  g_logReady = true;
+  if (g_log) {
+    SYSTEMTIME st;
+    GetLocalTime(&st);
+    std::fprintf(g_log,
+                 "==== NZL overlay log %04d-%02d-%02d %02d:%02d:%02d ====\n",
+                 st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
+    std::fflush(g_log);
+  }
+}
+static void nlog(const char* fmt, ...) {
+  char buf[1200];
+  va_list ap;
+  va_start(ap, fmt);
+  std::vsnprintf(buf, sizeof(buf) - 1, fmt, ap);
+  va_end(ap);
+  SYSTEMTIME st;
+  GetLocalTime(&st);
+  char line[1300];
+  std::snprintf(line, sizeof(line) - 1, "[%02d:%02d:%02d.%03d] %s",
+                st.wHour, st.wMinute, st.wSecond, st.wMilliseconds, buf);
+  if (g_logReady) EnterCriticalSection(&g_logCs);
+  std::fputs(line, stdout);
+  std::fflush(stdout);
+  if (g_log) {
+    std::fputs(line, g_log);
+    std::fflush(g_log);
+  }
+  if (g_logReady) LeaveCriticalSection(&g_logCs);
+}
+
 static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
   switch (m) {
     case WM_LBUTTONDOWN:
@@ -310,6 +362,8 @@ static bool find_entity_list(IMemory& m, uint32_t pid, uint64_t root1,
         bi = li;
         bi.field = field;
         std::memcpy(bname, nm, sizeof(bname));
+      } else if (sc < 0 && !bname[0]) {
+        std::memcpy(bname, nm, sizeof(bname)); // rejected candidate, for the log
       }
     }
   };
@@ -344,10 +398,10 @@ static bool find_entity_list(IMemory& m, uint32_t pid, uint64_t root1,
     if (now - t_diag > 5000) {
       t_diag = now;
       if (best >= 20)
-        std::printf("[NZL] discovery: list OK shape=%d count=%u klass=%s score=%d field=%#x\n",
+        nlog("[NZL] discovery: list OK shape=%d count=%u klass=%s score=%d field=%#x\n",
                     bi.shape, bi.count, bname, best, bi.field);
       else
-        std::printf("[NZL] discovery: no list (tried %d shapes, best score %d, klass=%s)\n",
+        nlog("[NZL] discovery: no list (tried %d shapes, best score %d, klass=%s)\n",
                     tried, best, bname);
     }
   }
@@ -504,6 +558,7 @@ struct FieldProbe {
   int name_off = -1;  // entity name string ptr offset
   int type_off = -1;  // loot type string ptr offset
   int pos_off = -1;   // entity position Vector3 offset (dynamic, validated)
+  int pos_deref = -1; // -1 = direct Vector3; >=0 = vec3 at *(obj+pos_off)+deref
   int name_tries = 0;
   int type_tries = 0;
   int pos_tries = 0;
@@ -513,57 +568,88 @@ static void probe_fields(IMemory& m, uint32_t pid,
                          const std::vector<uint64_t>& ents,
                          const std::vector<uint64_t>& loot,
                          FieldProbe& fp) {
-  // POS: a Vector3 field that puts every sampled entity within 800 world
-  // units of the live camera. Validated dynamically - the static
-  // kOffCharPos is only a fallback (standing rule: no invented offsets).
-  if (fp.pos_off < 0 && fp.pos_tries < 6 && ents.size() >= 2 &&
-      InterlockedCompareExchange(&g_camOk, 0, 0)) {
-    ++fp.pos_tries;
-    static const uint64_t kCands[] = {0x08, 0x10, 0x18, 0x20, 0x28, 0x30,
-                                      0x38, 0x40, 0x48, 0x50, 0x58, 0x60,
-                                      0x68, 0x70, 0x78, 0x588};
+  // POS v2 (rev11): find the Vector3 that puts the entities near the live
+  // camera. Direct candidates 0x08..0x78 + 0x588 (RobRun RE) AND Unity
+  // style indirections (ptr field -> vec3 inside the target). Every attempt
+  // logs per-candidate hits/tot stats to nzl_log.txt - a failure shows
+  // exactly what the memory looked like instead of silently trying again.
+  {
+    struct Cand { uint32_t base; int deref; };
+    static const Cand kCands[] = {
+      {0x08,-1},{0x10,-1},{0x18,-1},{0x20,-1},{0x28,-1},{0x30,-1},{0x38,-1},
+      {0x40,-1},{0x48,-1},{0x50,-1},{0x58,-1},{0x60,-1},{0x68,-1},{0x70,-1},
+      {0x78,-1},{0x588,-1},
+      {0x18,0x90},{0x20,0x90},{0x28,0x90},{0x30,0x90},
+      {0x18,0x80},{0x20,0x80},{0x28,0x80},{0x30,0x80},
+      {0x18,0x38},{0x20,0x38},{0x28,0x38},{0x30,0x38},
+      {0x18,0x588},{0x20,0x588},{0x28,0x588},{0x30,0x588},
+    };
     const int NC = (int)(sizeof(kCands) / sizeof(kCands[0]));
-    Vec3 cam = g_camPos;
-    int hits[16] = {};
-    int near_[16] = {};
-    int tot[16] = {};
-    size_t nent = ents.size() < 32 ? ents.size() : 32;
-    for (size_t g = 0; g < nent; g += 4) {
-      size_t n = (nent - g > 4) ? 4 : (nent - g);
-      uint8_t buf[4 * 16 * 12] = {};
-      std::vector<BulkReq> reqs;
-      reqs.reserve(n * NC);
-      for (size_t k = 0; k < n; ++k)
+    if (fp.pos_off < 0 && fp.pos_tries < 8 && ents.size() >= 2) {
+      if (!InterlockedCompareExchange(&g_camOk, 0, 0)) {
+        static ULONGLONG t_wait = 0;
+        ULONGLONG nw = GetTickCount64();
+        if (nw - t_wait > 10000) {
+          t_wait = nw;
+          nlog("[NZL] pos probe WAITING: camera not ready (needs chain+cam read)\n");
+        }
+      } else {
+        ++fp.pos_tries;
+        Vec3 cam = g_camPos;
+        int hits[32] = {}, near_[32] = {}, tot[32] = {};
+        size_t nent = ents.size() < 12 ? ents.size() : 12;
+        for (size_t e = 0; e < nent; ++e) {
+          for (int c = 0; c < NC; ++c) {
+            Vec3 v{};
+            if (kCands[c].deref < 0) {
+              if (!m.read(pid, ents[e] + kCands[c].base, &v, 12)) continue;
+            } else {
+              uint64_t p = 0;
+              if (!m.read(pid, ents[e] + kCands[c].base, &p, 8) || !canonical_ref(p))
+                continue;
+              if (!m.read(pid, p + (uint64_t)kCands[c].deref, &v, 12)) continue;
+            }
+            if (!finite(v)) continue;
+            ++tot[c];
+            float d = length(sub(v, cam));
+            if (d < 1500.0f) ++hits[c];
+            if (d < 50.0f) ++near_[c]; // the local player sits at the camera
+          }
+        }
+        char cline[700];
+        int cp = 0;
+        cline[0] = 0;
+        for (int c = 0; c < NC && cp < 560; ++c) {
+          if (!tot[c]) continue;
+          char tag[16] = {};
+          if (kCands[c].deref >= 0)
+            std::snprintf(tag, sizeof(tag), "->+%x", kCands[c].deref);
+          cp += std::snprintf(cline + cp, sizeof(cline) - cp, " +%x%s:%d/%d",
+                              kCands[c].base, tag, hits[c], tot[c]);
+        }
+        nlog("[NZL] pos probe try %d cam=(%.0f,%.0f,%.0f) hits/tot:%s\n",
+             fp.pos_tries, (double)cam.x, (double)cam.y, (double)cam.z, cline);
+        int best_c = -1, best_n = 0;
         for (int c = 0; c < NC; ++c)
-          reqs.push_back({ents[g + k] + kCands[c], (uint32_t)((k * NC + c) * 12), 12});
-      if (!m.bulk_read(pid, reqs, (uint32_t)(n * NC * 12), buf)) continue;
-      for (size_t k = 0; k < n; ++k) {
-        for (int c = 0; c < NC; ++c) {
-          Vec3 v{};
-          std::memcpy(&v, buf + (k * NC + c) * 12, 12);
-          if (!finite(v)) continue;
-          ++tot[c];
-          float d = length(sub(v, cam));
-          if (d < 1500.0f) ++hits[c];
-          if (d < 50.0f) ++near_[c]; // the local player sits at the camera
+          if (tot[c] >= 2 && hits[c] * 4 >= tot[c] * 3 && near_[c] >= 1 &&
+              hits[c] > best_n) {
+            best_n = hits[c];
+            best_c = c;
+          }
+        if (best_c >= 0) {
+          fp.pos_off = (int)kCands[best_c].base;
+          fp.pos_deref = kCands[best_c].deref;
+          nlog("[NZL] pos field @+%#x%s (%d/%d near, %d at camera)\n",
+               (unsigned)fp.pos_off,
+               kCands[best_c].deref < 0 ? "" : " (indirect)",
+               best_n, tot[best_c], near_[best_c]);
+        } else if (fp.pos_tries >= 8) {
+          fp.pos_off = (int)kOffCharPos;
+          fp.pos_deref = -1;
+          nlog("[NZL] pos field NOT found after %d tries - using static +%#x\n",
+               fp.pos_tries, (unsigned)kOffCharPos);
         }
       }
-    }
-    int best_c = -1, best_n = 0;
-    for (int c = 0; c < NC; ++c)
-      if (tot[c] >= 2 && hits[c] * 4 >= tot[c] * 3 && near_[c] >= 1 &&
-          hits[c] > best_n) {
-        best_n = hits[c];
-        best_c = c;
-      }
-    if (best_c >= 0) {
-      fp.pos_off = (int)kCands[best_c];
-      std::printf("[NZL] pos field @+%#x (%d/%d near, %d at camera)\n",
-                  (unsigned)fp.pos_off, best_n, tot[best_c], near_[best_c]);
-    } else if (fp.pos_tries >= 6) {
-      fp.pos_off = (int)kOffCharPos;
-      std::printf("[NZL] pos field not found - using static +%#x (check draws)\n",
-                  (unsigned)kOffCharPos);
     }
   }
   // NAME: same-offset strings on >=2 entities, differing contents.
@@ -581,14 +667,14 @@ static void probe_fields(IMemory& m, uint32_t pid,
         if (!read_str_slot(m, pid, pe, s1, 24, true)) continue;
         if (std::strcmp(s0, s1) != 0) {
           fp.name_off = (int)off;
-          std::printf("[NZL] name field @+%#x (e.g. \"%s\" / \"%s\")\n",
+          nlog("[NZL] name field @+%#x (e.g. \"%s\" / \"%s\")\n",
                       (unsigned)off, s0, s1);
           break;
         }
       }
     }
     if (fp.name_off < 0 && fp.name_tries >= 4)
-      std::printf("[NZL] name field not found (labels stay nameless).\n");
+      nlog("[NZL] name field not found (labels stay nameless).\n");
   }
   // LOOT TYPE: a string field holding a known item-id-like token.
   if (fp.type_off < 0 && fp.type_tries < 4 && !loot.empty()) {
@@ -601,21 +687,27 @@ static void probe_fields(IMemory& m, uint32_t pid,
       for (int h = 0; kLootIdHints[h]; ++h) {
         if (std::strstr(s0, kLootIdHints[h]) == s0) {
           fp.type_off = (int)off;
-          std::printf("[NZL] loot type field @+%#x (e.g. \"%s\")\n",
+          nlog("[NZL] loot type field @+%#x (e.g. \"%s\")\n",
                       (unsigned)off, s0);
           break;
         }
       }
     }
     if (fp.type_off < 0 && fp.type_tries >= 4)
-      std::printf("[NZL] loot type string not found (falls back to id).\n");
+      nlog("[NZL] loot type string not found (falls back to id).\n");
   }
 }
 
 // The reference walk shows entity lists of WRAPPER entries (entry+0x30 ->
 // BattleCharacterEntityModel). Resolution order: the documented +0x30
-// inner object first (source data from the reference reader), then the
-// direct entry, then a scan of 0x08..0x60 for a known entity class.
+// inner object first, then any entity-looking inner (Entity/Player/
+// Character in the class name - their walk generalized), then the entry
+// itself, then a loose known-class scan when the outer class is unknown.
+static bool entity_klass(const char* n) {
+  return std::strstr(n, "Entity") || std::strstr(n, "Player") ||
+         std::strstr(n, "Character");
+}
+
 static int probe_entity_inner(IMemory& m, uint32_t pid,
                               const std::vector<uint64_t>& refs) {
   if (refs.size() < 2) return -1;
@@ -626,31 +718,55 @@ static int probe_entity_inner(IMemory& m, uint32_t pid,
     ULONGLONG now = GetTickCount64();
     if (now - t_db > 5000) {
       t_db = now;
-      uint64_t inner30 = 0;
-      char inm[40] = {};
-      m.read(pid, refs[0] + 0x30, &inner30, 8);
-      bool has30 = canonical_ref(inner30) && klass_name(m, pid, inner30, inm, 40);
-      std::printf("[NZL] ents: %zu refs, klass=%s, +0x30 -> %s%s\n",
-                  refs.size(), outer_known ? outer : "?",
-                  has30 ? inm : "(none)", outer_known ? "" : " [outer unknown]");
+      // Fieldmap of the first entry: klass name behind every 8-byte field.
+      // This is the evidence trail for wrapper layouts.
+      char fmap[400];
+      int p = 0;
+      fmap[0] = 0;
+      for (uint64_t off = 0x10; off <= 0x58; off += 8) {
+        uint64_t q = 0;
+        char kn[24] = {};
+        m.read(pid, refs[0] + off, &q, 8);
+        bool okk = canonical_ref(q) && klass_name(m, pid, q, kn, 24);
+        p += std::snprintf(fmap + p, sizeof(fmap) - p, " +%llx=%s",
+                           (unsigned long long)off, okk ? kn : "-");
+      }
+      nlog("[NZL] ents: %zu refs, klass=%s fieldmap:%s\n",
+           refs.size(), outer_known ? outer : "?", fmap);
     }
   }
-  // (1) documented entry+0x30 -> entity object
+  // (1) documented entry+0x30 -> entity object; EventModel (decoy seen in
+  //     test #5) does not match entity_klass and is ignored.
   {
     uint64_t p0 = 0, p1 = 0;
     if (m.read(pid, refs[0] + 0x30, &p0, 8) && canonical_ref(p0) &&
         m.read(pid, refs[1] + 0x30, &p1, 8) && canonical_ref(p1)) {
       char a[40] = {}, b[40] = {};
       if (klass_name(m, pid, p0, a, 40) && klass_name(m, pid, p1, b, 40) &&
-          std::strcmp(a, b) == 0 && known_klass(a)) {
-        std::printf("[NZL] entity wrapper: +0x30 -> %s\n", a);
+          std::strcmp(a, b) == 0 && entity_klass(a)) {
+        nlog("[NZL] entity wrapper: +0x30 -> %s\n", a);
         return 0x30;
       }
     }
   }
-  // (2) the entries themselves are the entity objects
+  // (2) scan for an "Entity"-named inner object (their BattleCharacterEntity
+  //     Model walk generalized). Strict: only "Entity" so a known outer
+  //     entry never gets remapped onto an arbitrary related object.
+  for (uint64_t off = 0x08; off <= 0x60; off += 8) {
+    uint64_t p0 = 0, p1 = 0;
+    if (!m.read(pid, refs[0] + off, &p0, 8) || !canonical_ref(p0)) continue;
+    if (!m.read(pid, refs[1] + off, &p1, 8) || !canonical_ref(p1)) continue;
+    char a[40] = {}, b[40] = {};
+    if (!klass_name(m, pid, p0, a, 40) || !klass_name(m, pid, p1, b, 40)) continue;
+    if (std::strcmp(a, b) == 0 && std::strstr(a, "Entity")) {
+      nlog("[NZL] entity wrapper: inner object at +0x%llx (klass=%s)\n",
+           (unsigned long long)off, a);
+      return (int)off;
+    }
+  }
+  // (3) the entries themselves are the entity objects
   if (outer_known) return 0;
-  // (3) scan for a known inner object
+  // (4) loose scan only when the outer class is unknown
   for (uint64_t off = 0x08; off <= 0x60; off += 8) {
     uint64_t p0 = 0, p1 = 0;
     if (!m.read(pid, refs[0] + off, &p0, 8) || !canonical_ref(p0)) continue;
@@ -658,8 +774,8 @@ static int probe_entity_inner(IMemory& m, uint32_t pid,
     char a[40] = {}, b[40] = {};
     if (!klass_name(m, pid, p0, a, 40) || !klass_name(m, pid, p1, b, 40)) continue;
     if (std::strcmp(a, b) == 0 && known_klass(a)) {
-      std::printf("[NZL] entity wrapper: inner object at +0x%llx (klass=%s)\n",
-                  (unsigned long long)off, a);
+      nlog("[NZL] entity wrapper: inner object at +0x%llx (klass=%s)\n",
+           (unsigned long long)off, a);
       return (int)off;
     }
   }
@@ -771,7 +887,7 @@ static bool harvest_refs(IMemory& m, uint32_t pid, uint64_t root1, uint64_t root
   }
   if (best.size() < 2) return false;
   out = std::move(best);
-  std::printf("[NZL] harvest: %zu refs klass=%s\n", out.size(), bestklass);
+  nlog("[NZL] harvest: %zu refs klass=%s\n", out.size(), bestklass);
   return true;
 }
 
@@ -797,16 +913,33 @@ static void read_entities(IMemory& m, uint32_t pid, const std::vector<uint64_t>&
   out.reserve(chars.size());
   // Dynamic probed offsets win; static config offsets are the fallback.
   const uint64_t pos_off = fp.pos_off >= 0 ? (uint64_t)fp.pos_off : kOffCharPos;
+  const int pos_deref = fp.pos_deref;
   size_t i = 0;
   while (i < chars.size()) {
     size_t n = (chars.size() - i > 21) ? 21 : (chars.size() - i);
     uint8_t buf[21 * 17] = {};
+    uint8_t have[21] = {};
     std::vector<BulkReq> reqs;
     reqs.reserve(n * 3);
+    // Indirect position (rev11): pos vec3 lives inside a child object.
+    uint64_t inner[21] = {};
+    if (pos_deref >= 0) {
+      std::vector<BulkReq> pre;
+      pre.reserve(n);
+      for (size_t k = 0; k < n; ++k)
+        if (chars[i + k]) pre.push_back({chars[i + k] + pos_off, (uint32_t)(k * 8), 8});
+      if (!pre.empty()) m.bulk_read(pid, pre, (uint32_t)(n * 8), inner);
+    }
     for (size_t k = 0; k < n; ++k) {
       uint64_t ch = chars[i + k];
       if (!ch) continue;
-      reqs.push_back({ch + pos_off, (uint32_t)(k * 17), 12});
+      uint64_t pos_addr = ch + pos_off;
+      if (pos_deref >= 0) {
+        if (!canonical_ref(inner[k])) continue;
+        pos_addr = inner[k] + (uint64_t)pos_deref;
+      }
+      have[k] = 1;
+      reqs.push_back({pos_addr, (uint32_t)(k * 17), 12});
       reqs.push_back({ch + kOffCharTeam, (uint32_t)(k * 17 + 12), 4});
       reqs.push_back({ch + kOffCharDead, (uint32_t)(k * 17 + 16), 1});
     }
@@ -814,7 +947,7 @@ static void read_entities(IMemory& m, uint32_t pid, const std::vector<uint64_t>&
       for (size_t k = 0; k < n; ++k) {
         Entity e;
         e.addr = chars[i + k];
-        if (!e.addr) continue;
+        if (!e.addr || !have[k]) continue;
         std::memcpy(&e.pos, buf + k * 17, 12);
         if (!finite(e.pos)) continue;
         std::memcpy(&e.team, buf + k * 17 + 12, 4);
@@ -1179,12 +1312,12 @@ static DWORD WINAPI DataThreadProc(LPVOID) {
         mem.read(pid, ga + klasses[i].rva, &g_scan.kp[i], 8);
       }
       if (all) {
-        std::printf("[NZL] classes OK (background attach).\n");
+        nlog("[NZL] classes OK (background attach).\n");
         break;
       }
     }
     if (!InterlockedCompareExchange(&g_scan.stop, 0, 0))
-      std::printf("[NZL] waiting for GameAssembly.dll...\n");
+      nlog("[NZL] waiting for GameAssembly.dll...\n");
     Sleep(1500);
   }
   if (InterlockedCompareExchange(&g_scan.stop, 0, 0)) return 0;
@@ -1208,7 +1341,7 @@ static DWORD WINAPI DataThreadProc(LPVOID) {
       if (gg) {
         g = gg; // must adopt it: resolve_chain below uses g
         InterlockedExchange64(&g_scan.found, (LONG64)gg);
-        std::printf("[NZL] Game=0x%llx (kernel scan)\n", (unsigned long long)gg);
+        nlog("[NZL] Game=0x%llx (kernel scan)\n", (unsigned long long)gg);
       } else {
         Sleep(1500);
         continue;
@@ -1217,7 +1350,18 @@ static DWORD WINAPI DataThreadProc(LPVOID) {
     ULONGLONG now = GetTickCount64();
     if (now - tResolve > 400) {
       tResolve = now;
+      bool was_ok = chain_ok;
       chain_ok = resolve_chain(mem, pid, (uint64_t)g, chain);
+      if (chain_ok != was_ok) {
+        if (chain_ok)
+          nlog("[NZL] chain OK: GM=0x%llx BM=0x%llx BEM=0x%llx WEM=0x%llx "
+               "cam=0x%llx chars=0x%llx\n",
+               (unsigned long long)chain.game_model, (unsigned long long)chain.battle,
+               (unsigned long long)chain.entities, (unsigned long long)chain.world,
+               (unsigned long long)chain.camera, (unsigned long long)chain.chars);
+        else
+          nlog("[NZL] chain LOST - re-resolving\n");
+      }
       if (chain_ok) {
         tChainFail = now;
         InterlockedExchange(&g_scan.stage, 5);
@@ -1286,7 +1430,7 @@ static void print_transport_diag() {
   HKEY h = NULL;
   LSTATUS r = RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SYSTEM\\NaCoreFilter", 0, KEY_READ, &h);
   if (r != ERROR_SUCCESS) {
-    std::printf("[NZL] diag: registry key missing (normal after first attach; "
+    nlog("[NZL] diag: registry key missing (normal after first attach; "
                 "cache fallback used) or driver init never published (err=%lu)\n",
                 (unsigned long)r);
     return;
@@ -1298,20 +1442,20 @@ static void print_transport_diag() {
   RegQueryValueExW(h, L"Shm", NULL, NULL, (BYTE*)shm, &ssz);
   RegCloseKey(h);
   if (rs == ERROR_SUCCESS)
-    std::printf("[NZL] diag: driver InitStatus=%ld (5=ready, -2=SD, -3=section, -4=map)\n",
+    nlog("[NZL] diag: driver InitStatus=%ld (5=ready, -2=SD, -3=section, -4=map)\n",
                 (long)st);
   else
-    std::printf("[NZL] diag: registry key exists but no InitStatus (old driver build)\n");
+    nlog("[NZL] diag: registry key exists but no InitStatus (old driver build)\n");
   if (shm[0]) {
     WCHAR full[80];
     swprintf_s(full, L"Global\\%s", shm);
     HANDLE hm = OpenFileMappingW(FILE_MAP_ALL_ACCESS, FALSE, full);
     if (!hm) {
-      std::printf("[NZL] diag: section not openable, GetLastError=%lu\n",
+      nlog("[NZL] diag: section not openable, GetLastError=%lu\n",
                   (unsigned long)GetLastError());
     } else {
       CloseHandle(hm);
-      std::printf("[NZL] diag: section OK - transport handshake/probe failing\n");
+      nlog("[NZL] diag: section OK - transport handshake/probe failing\n");
     }
   }
 }
@@ -1322,8 +1466,12 @@ int main() {
   // kernel waits quantise to the clock tick (15.6 ms by default). This
   // alone drops one round-trip from ~15 ms to ~1 ms.
   timeBeginPeriod(1);
-  std::printf("[NZL Studio overlay v2] INSERT=menu, END=exit, hold aim_key to aim.\n");
-  std::printf("[NZL] auto-attach: waits for driver + game, reconnects across loading screens.\n");
+  log_open();
+  wchar_t logTxt[MAX_PATH + 40];
+  swprintf_s(logTxt, L"[NZL] log file: %s\n", g_logPath);
+  WriteConsoleW(GetStdHandle(STD_OUTPUT_HANDLE), logTxt, (DWORD)wcslen(logTxt), nullptr, nullptr);
+  nlog("[NZL Studio overlay v2] INSERT=menu, END=exit, hold aim_key to aim.\n");
+  nlog("[NZL] auto-attach: waits for driver + game, reconnects across loading screens.\n");
 
   // Declared before the first goto (C++ goto cannot bypass inits).
   HANDLE hScan = nullptr;
@@ -1335,10 +1483,10 @@ int main() {
   for (;;) {
     pid = find_pid(L"ROB RUN.exe");
     if (pid) break;
-    std::printf("[NZL] waiting for ROB RUN.exe (start the game or run NZL-Launch.ps1)...\n");
+    nlog("[NZL] waiting for ROB RUN.exe (start the game or run NZL-Launch.ps1)...\n");
     Sleep(2000);
   }
-  std::printf("[NZL] game pid=%lu\n", (unsigned long)pid);
+  nlog("[NZL] game pid=%lu\n", (unsigned long)pid);
 
   // -- 2. driver transport (NZL-LoadDriver.ps1 loads it) --
   for (;;) {
@@ -1346,25 +1494,25 @@ int main() {
     if (g_mem) {
       QueryResult probe{};
       if (g_mem->query_vm(pid, 0x10000, probe)) break;
-      std::printf("[NZL] transport mapped but handshake failed - retrying...\n");
+      nlog("[NZL] transport mapped but handshake failed - retrying...\n");
       delete g_mem;
       g_mem = nullptr;
     } else {
       print_transport_diag();
     }
-    std::printf("[NZL] waiting for driver (run NZL-LoadDriver.ps1 as admin)...\n");
+    nlog("[NZL] waiting for driver (run NZL-LoadDriver.ps1 as admin)...\n");
     Sleep(2000);
   }
   IMemory& mem = *g_mem;
-  std::printf("[NZL] transport OK. Finding GameAssembly...\n");
+  nlog("[NZL] transport OK. Finding GameAssembly...\n");
 
   // -- 3..5 (GameAssembly, klass RVAs, Game instance) now run on the
   // background data thread: the window + menu appear IMMEDIATELY and
   // discovery can never block the render loop (rev6's 8s freeze fix).
   if (kOffCharStats == kUnknown)
-    std::printf("[NZL] GATED: HP/armor (no verified offsets) - see tools/OFFSETS.md.\n");
+    nlog("[NZL] GATED: HP/armor (no verified offsets) - see tools/OFFSETS.md.\n");
   if (kOffCarsList == kUnknown)
-    std::printf("[NZL] GATED: cars list offset - see tools/OFFSETS.md.\n");
+    nlog("[NZL] GATED: cars list offset - see tools/OFFSETS.md.\n");
 
   load_settings("nzl_settings.ini", g_settings);
 
@@ -1380,7 +1528,7 @@ int main() {
                          L"WindowsShellHost", L"Windows Shell Host", WS_POPUP,
                          0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN),
                          nullptr, nullptr, wc.hInstance, nullptr);
-  if (!hwnd) { std::printf("[NZL] overlay window failed.\n"); goto fail; }
+  if (!hwnd) { nlog("[NZL] overlay window failed.\n"); goto fail; }
   SetLayeredWindowAttributes(hwnd, RGB(0, 0, 0), 0, LWA_COLORKEY);
   ShowWindow(hwnd, SW_SHOW);
 
@@ -1440,7 +1588,7 @@ int main() {
       if (tFrame - tLastAlive > 2000) {
         tLastAlive = tFrame;
         if (!find_pid(L"ROB RUN.exe")) {
-          std::printf("[NZL] game exited — closing overlay.\n");
+          nlog("[NZL] game exited — closing overlay.\n");
           break;
         }
         if (g_settings.stream_proof)
@@ -1487,6 +1635,29 @@ int main() {
           li.dist = length(sub(li.pos, cam.pos));
           li.onscreen = w2s(li.pos, cam.pos, cam.fwd, cam.right, cam.up,
                             g_settings.fov, SW, SH, li.screen);
+        }
+      }
+
+      // rev11: persistent status line every 10 s - the log always shows
+      // what each stage produced, without guessing.
+      {
+        static ULONGLONG t_stat = 0;
+        if (tFrame - t_stat > 10000) {
+          t_stat = tFrame;
+          int onscr = 0;
+          for (auto& e : ents) if (e.onscreen) ++onscr;
+          int lon = 0;
+          for (auto& li : lootItems) if (li.onscreen) ++lon;
+          char samp[80] = "none";
+          if (!ents.empty())
+            std::snprintf(samp, sizeof(samp), "(%.0f,%.0f,%.0f) d=%.0f",
+                          (double)ents[0].pos.x, (double)ents[0].pos.y,
+                          (double)ents[0].pos.z, (double)ents[0].dist);
+          nlog("[NZL] status: chain:%d cam:%d refs:%zu ents:%zu onscreen:%d "
+               "loot:%zu onscreen:%d pos_off:%#x deref:%d name_off:%#x first:%s\n",
+               g_chain_ok ? 1 : 0, cam.ok ? 1 : 0, charsRefs.size(), ents.size(),
+               onscr, lootItems.size(), lon, (unsigned)fpSnap.pos_off,
+               fpSnap.pos_deref, (unsigned)fpSnap.name_off, samp);
         }
       }
 
@@ -1667,12 +1838,12 @@ int main() {
       if (g_menu.pending_action) {
         switch (g_menu.pending_action) {
           case 1: save_settings("nzl_settings.ini", g_settings);
-                  std::printf("[NZL] settings saved.\n"); break;
+                  nlog("[NZL] settings saved.\n"); break;
           case 2: load_settings("nzl_settings.ini", g_settings);
-                  std::printf("[NZL] settings loaded.\n"); break;
+                  nlog("[NZL] settings loaded.\n"); break;
           case 3: g_settings = Settings{};
-                  std::printf("[NZL] settings reset.\n"); break;
-          case 4: std::printf("[NZL] driver unload requested from menu.\n");
+                  nlog("[NZL] settings reset.\n"); break;
+          case 4: nlog("[NZL] driver unload requested from menu.\n");
                   running = false; break;
         }
         g_menu.pending_action = 0;
@@ -1711,10 +1882,10 @@ int main() {
   save_settings("nzl_settings.ini", g_settings);
   // Driver tears itself down (cmd 10): worker stops, section + registry
   // key deleted. Next run maps a fresh driver without a reboot.
-  std::printf("[NZL] unloading driver (cmd 10)...\n");
+  nlog("[NZL] unloading driver (cmd 10)...\n");
   mem.shutdown();
   delete g_mem; g_mem = nullptr;
-  std::printf("[NZL] overlay closed, driver unloaded. Safe to retest without reboot.\n");
+  nlog("[NZL] overlay closed, driver unloaded. Safe to retest without reboot.\n");
   timeEndPeriod(1);
   return 0;
 
