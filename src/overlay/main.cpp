@@ -138,6 +138,9 @@ static bool resolve_chain(IMemory& m, uint32_t pid, uint64_t game, Chain& c) {
 
 struct Camera {
   Vec3 pos{}, right{}, up{}, fwd{};
+  Quat q{};
+  Vec3 r0{}, r1{}, r2{};
+  bool has_quat = false, has_rows = false;
   bool ok = false;
 };
 
@@ -162,27 +165,61 @@ static bool read_camera(IMemory& m, uint32_t pid, const Chain& c, Camera& cam,
   std::memcpy(&up, buf + 44, 12);
   std::memcpy(&fwd, buf + 56, 12);
   if (!finite(pos)) return false;
+  cam.pos = pos;
+  cam.q = q;
+  cam.r0 = right; cam.r1 = up; cam.r2 = fwd; // raw rows as read
 
   if (use_quat && finite(q)) {
     float l = quat_len(q);
     if (l > 0.5f && l < 2.0f && quat_to_basis(q, fwd, right, up)) {
-      cam.pos = pos; cam.right = right; cam.up = up; cam.fwd = fwd;
+      cam.has_quat = true;
+      cam.right = right; cam.up = up; cam.fwd = fwd;
       cam.ok = true;
-      return true;
     }
   }
-  // Direct basis fallback (or primary when basis_quat off).
+  // Direct basis rows (fallback, or primary when basis_quat off).
   auto okv = [](const Vec3& v) {
     float l = length(v);
     return finite(v) && l > 0.5f && l < 1.5f;
   };
-  if (okv(right) && okv(up) && okv(fwd)) {
-    cam.pos = pos; cam.right = right; cam.up = up; cam.fwd = fwd;
-    cam.ok = true;
-    return true;
+  if (okv(cam.r0) && okv(cam.r1) && okv(cam.r2)) {
+    cam.has_rows = true;
+    if (!cam.ok) {
+      cam.right = cam.r0; cam.up = cam.r1; cam.fwd = cam.r2;
+      cam.ok = true;
+    }
   }
-  return false;
+  return cam.ok;
 }
+
+// ---- rev15: camera basis self-calibration -----------------------------
+// The rotation is readable as a quaternion (cam+0x2c) or as direct basis
+// rows (cam+0x3c/0x48/0x54), and either may be stored row-major or
+// column-major. The winning interpretation puts the nearest entity (the
+// local player rides 2..16 m from the camera in third person) in the
+// bottom-center of the screen and keeps up near world-up. Scored live
+// against real entities; sticky so it cannot flap.
+static int g_basis_mode = -1;
+static bool basis_for_mode(const Camera& raw, int mode, Vec3& right,
+                           Vec3& up, Vec3& fwd) {
+  Vec3 r{}, u{}, f{};
+  if (mode < 2) {
+    if (!raw.has_quat) return false;
+    if (!quat_to_basis(raw.q, f, r, u)) return false;
+  } else {
+    if (!raw.has_rows) return false;
+    r = raw.r0; u = raw.r1; f = raw.r2;
+  }
+  if (mode & 1) { // column-major: transpose the rotation matrix
+    right = {r.x, u.x, f.x};
+    up    = {r.y, u.y, f.y};
+    fwd   = {r.z, u.z, f.z};
+  } else {
+    right = r; up = u; fwd = f;
+  }
+  return finite(right) && finite(up) && finite(fwd);
+}
+
 
 // Read a list of object refs. Handles all three shapes the game data
 // can take, picking the interpretation whose sample pointers look like
@@ -613,14 +650,12 @@ static void probe_fields(IMemory& m, uint32_t pid,
   // Paths, most likely first per the RobRun RE (record pos +0x588):
   //   ptr(+A) -> ptr(+B) -> vec3(+C), ptr(+A) -> vec3(+B), vec3(+A).
   // Full per-candidate table (plaus/tot, spread, near) goes to the log.
-  // POS (rev14): offsets come from the REFERENCE BINARY (nzl_overlay.exe
-  // offsets table @0x140006fc7: entry+0x10 = position). No more blind
-  // scanning - it starved the render (lock contention, 6 fps). A cheap
-  // live verifier picks the correct interpretation of +0x10:
-  //   1) direct Vector3 at +0x10          (reference table)
-  //   2) ptr(+0x10) -> Vector3(+0x38)     (Transform position)
-  //   3) ptr(+0x58) -> Vector3(+0x10)     (CharacterTransformModel)
-  //   4) ptr(+0x58) -> Vector3(+0x38)
+  // POS (rev15): offsets come from the REFERENCE BINARY (nzl_overlay.exe:
+  // collector 0x140002d20 reads pos as *(entity+OFF1)+0x10 - one deref,
+  // then +0x10). Cheap live verifier picks the correct interpretation:
+  // the reference family ptr(+X) -> vec3(+0x10) for X in the pointer
+  // fields, plus direct +0x10 and the transform-model variants. No
+  // scanning - the old scan starved the render (6 fps, tests #8).
   if (fp.pos_off < 0 && fp.pos_tries < 3 && ents.size() >= 2) {
     if (!InterlockedCompareExchange(&g_camOk, 0, 0)) {
       static ULONGLONG t_wait = 0;
@@ -632,17 +667,16 @@ static void probe_fields(IMemory& m, uint32_t pid,
     } else {
       ++fp.pos_tries;
       Vec3 cam = g_camPos;
-      const int NC = 4;
-      const uint32_t o0[NC] = { 0x10u, 0x10u, 0x58u, 0x58u };
-      const int d1[NC] = { -1, 0x38, 0x10, 0x38 };
-      const char* tag[NC] = {
-        "+10 direct (reference)", "+10->+38 (transform)",
-        "+58->+10 (transform model)", "+58->+38 (transform model)" };
-      int plaus[NC] = {}, tots[NC] = {}, nears[NC] = {};
-      float mnx[NC] = {1e9f,1e9f,1e9f,1e9f}, mny[NC] = {1e9f,1e9f,1e9f,1e9f};
-      float mnz[NC] = {1e9f,1e9f,1e9f,1e9f};
-      float mxx[NC] = {-1e9f,-1e9f,-1e9f,-1e9f}, mxy[NC] = {-1e9f,-1e9f,-1e9f,-1e9f};
-      float mxz[NC] = {-1e9f,-1e9f,-1e9f,-1e9f};
+      const uint32_t o0[] = { 0x10u, 0x10u, 0x58u, 0x58u,
+                              0x10u, 0x18u, 0x20u, 0x28u,
+                              0x30u, 0x38u, 0x40u, 0x48u, 0x50u };
+      const int d1[] = { -1, 0x38, 0x10, 0x38,
+                         0x10, 0x10, 0x10, 0x10,
+                         0x10, 0x10, 0x10, 0x10, 0x10 };
+      const int NC = (int)(sizeof(o0) / sizeof(o0[0]));
+      std::vector<int> plaus(NC), tots(NC), nears(NC);
+      std::vector<float> mnx(NC, 1e9f), mny(NC, 1e9f), mnz(NC, 1e9f);
+      std::vector<float> mxx(NC, -1e9f), mxy(NC, -1e9f), mxz(NC, -1e9f);
       size_t nent = ents.size() < 8 ? ents.size() : 8;
       for (size_t e = 0; e < nent; ++e) {
         for (int c = 0; c < NC; ++c) {
@@ -671,16 +705,20 @@ static void probe_fields(IMemory& m, uint32_t pid,
       auto spread_of = [&](int c) {
         return length(Vec3{mxx[c] - mnx[c], mxy[c] - mny[c], mxz[c] - mnz[c]});
       };
-      nlog("[NZL] pos verify try %d cam=(%.0f,%.0f,%.0f) "
-           "direct:%d/%d s%.0f n%d | d38:%d/%d s%.0f n%d | "
-           "58d10:%d/%d s%.0f n%d | 58d38:%d/%d s%.0f n%d\n",
-           fp.pos_tries, (double)cam.x, (double)cam.y, (double)cam.z,
-           plaus[0], tots[0], (double)spread_of(0), nears[0],
-           plaus[1], tots[1], (double)spread_of(1), nears[1],
-           plaus[2], tots[2], (double)spread_of(2), nears[2],
-           plaus[3], tots[3], (double)spread_of(3), nears[3]);
+      {
+        char cline[1400];
+        int cp = 0;
+        cline[0] = 0;
+        for (int c = 0; c < NC && cp < 1250; ++c)
+          cp += std::snprintf(cline + cp, sizeof(cline) - cp,
+                              " +%x%s%x:%d/%d,s%.0f,n%d", o0[c],
+                              d1[c] < 0 ? "(dir)" : "->+", d1[c] < 0 ? 0 : d1[c],
+                              plaus[c], tots[c], (double)spread_of(c), nears[c]);
+        nlog("[NZL] pos verify try %d cam=(%.0f,%.0f,%.0f)%s\n", fp.pos_tries,
+             (double)cam.x, (double)cam.y, (double)cam.z, cline);
+      }
       // Selection: >=2 plausible reads, real spread (map-scale field) or
-      // everyone clustered around the camera (match spawn).near is a soft
+      // everyone clustered around the camera (match spawn). Near is a soft
       // tiebreak only - when the camera reads near the world origin the
       // garbage zeroes also look "near".
       int best_c = -1;
@@ -690,16 +728,20 @@ static void probe_fields(IMemory& m, uint32_t pid,
         float sp = spread_of(c);
         bool clustered = sp < 30.0f && nears[c] >= (int)nent - 1 && nears[c] >= 2;
         if (sp < 30.0f && !clustered) continue;
+        // The reference family (deref -> +0x10) is the prior favourite.
+        float refbonus = (d1[c] == 0x10) ? 8.0f : 0.0f;
         float sc = (float)plaus[c] * 10.0f + (sp >= 30.0f ? 60.0f : 20.0f) +
-                   (float)nears[c] * 3.0f;
+                   (float)nears[c] * 3.0f + refbonus;
         if (sc > best_score) { best_score = sc; best_c = c; }
       }
       if (best_c >= 0) {
         fp.pos_off = (int)o0[best_c];
         fp.pos_deref = d1[best_c];
         fp.pos_deref2 = -1;
-        nlog("[NZL] pos path = %s (spread %.0f, %d near)\n", tag[best_c],
-             (double)spread_of(best_c), nears[best_c]);
+        nlog("[NZL] pos path = +%#x%s%+#x (spread %.0f, %d near)\n",
+             (unsigned)fp.pos_off, d1[best_c] < 0 ? " direct" : "->",
+             d1[best_c] < 0 ? 0 : d1[best_c], (double)spread_of(best_c),
+             nears[best_c]);
       } else if (fp.pos_tries >= 3) {
         fp.pos_off = (int)kOffCharPos;
         fp.pos_deref = -1;
@@ -905,6 +947,74 @@ static void remap_entities(IMemory& m, uint32_t pid, int inner_off,
   }
 }
 
+// ---- rev15: reference-binary EXACT list walk --------------------------
+// nzl_overlay.exe list reader 0x1400028d0 walks chain.chars as an ARRAY
+// OF STRUCTS (not a pointer array):
+//   count  = qword at arr+0x18 (the reference caps it at 0x800)
+//   entry  = arr + 0x20 + i * stride
+//   filter = int32 at entry+0x20 must be >= 0
+//   entity = qword at entry+0x30 - the object the field offsets
+//            (pos/team/dead/name) apply to.
+// The element size (stride) is derived live: the winning stride is the
+// one where the most sampled entries pass the filter + canonical-pointer
+// signature. This replaces blind discovery for the entity list.
+static bool reference_walk(IMemory& m, uint32_t pid, uint64_t arr,
+                           std::vector<uint64_t>& out, uint32_t* stride_out) {
+  uint64_t cnt64 = 0;
+  if (!m.read(pid, arr + kArrLength, &cnt64, 8)) return false;
+  if (cnt64 < 2 || cnt64 > kListMax) return false;
+  uint32_t cnt = (uint32_t)cnt64;
+  static const uint32_t kStrides[] = {
+      0x38, 0x40, 0x48, 0x50, 0x58, 0x60, 0x30, 0x28,
+      0x70, 0x80, 0xa0, 0x108, 0x5a8};
+  uint32_t ns = cnt < 10 ? cnt : 10;
+  uint32_t best_s = 0;
+  int best_hits = 0;
+  for (uint32_t s : kStrides) {
+    uint8_t buf[10 * 24] = {};
+    std::vector<BulkReq> reqs;
+    reqs.reserve(ns);
+    for (uint32_t i = 0; i < ns; ++i)
+      reqs.push_back({arr + kArrData + (uint64_t)i * s + 0x20,
+                      (uint32_t)(i * 24), 24});
+    if (!m.bulk_read(pid, reqs, ns * 24, buf)) continue;
+    int hits = 0;
+    for (uint32_t i = 0; i < ns; ++i) {
+      int32_t flt = 0;
+      uint64_t ent = 0;
+      std::memcpy(&flt, buf + i * 24, 4);
+      std::memcpy(&ent, buf + i * 24 + 16, 8);
+      if (flt >= 0 && canonical_ref(ent)) ++hits;
+    }
+    if (hits > best_hits) { best_hits = hits; best_s = s; }
+  }
+  if (best_s == 0 || best_hits < 2 || best_hits * 2 < (int)ns) return false;
+  out.clear();
+  out.reserve(cnt);
+  uint32_t i = 0;
+  while (i < cnt) {
+    uint32_t n = (cnt - i > 16) ? 16 : (cnt - i);
+    uint8_t buf[16 * 24] = {};
+    std::vector<BulkReq> reqs;
+    reqs.reserve(n);
+    for (uint32_t k = 0; k < n; ++k)
+      reqs.push_back({arr + kArrData + (uint64_t)(i + k) * best_s + 0x20,
+                      (uint32_t)(k * 24), 24});
+    if (!m.bulk_read(pid, reqs, n * 24, buf)) break;
+    for (uint32_t k = 0; k < n; ++k) {
+      int32_t flt = 0;
+      uint64_t ent = 0;
+      std::memcpy(&flt, buf + k * 24, 4);
+      std::memcpy(&ent, buf + k * 24 + 16, 8);
+      if (flt >= 0 && canonical_ref(ent)) out.push_back(ent);
+    }
+    i += n;
+  }
+  if (out.size() < 2) return false;
+  if (stride_out) *stride_out = best_s;
+  return true;
+}
+
 // ---- last-resort ref harvest -----------------------------------------
 // Collects same-class IL2CPP object refs out of the container's array
 // blobs. Covers Dictionary<T,V> (their audit validates one), unknown
@@ -1012,6 +1122,63 @@ struct Entity {
   bool onscreen = false;
   char name[24] = {};
 };
+
+static void calibrate_basis(const Camera& raw, const std::vector<Entity>& ents,
+                            int W, int H) {
+  // The local player rides 2..16 m from the camera in third person, but
+  // another player can stand closer - score the three nearest entities.
+  const Entity* pool[64] = {};
+  int np = 0;
+  for (auto& e : ents) {
+    if (!e.addr || e.dist > 16.0f) continue;
+    if (np < 64) pool[np++] = &e;
+  }
+  const Entity* near3[3] = {};
+  for (int k = 0; k < 3; ++k) {
+    const Entity* b = nullptr;
+    int bi = -1;
+    for (int i = 0; i < np; ++i)
+      if (pool[i] && (!b || pool[i]->dist < b->dist)) { b = pool[i]; bi = i; }
+    near3[k] = b;
+    if (bi >= 0) pool[bi] = nullptr;
+  }
+  if (!near3[0]) return;
+  int cur = g_basis_mode;
+  int best = cur < 0 ? 0 : cur;
+  float best_sc = -1e9f, cur_sc = -1e9f;
+  for (int mode = 0; mode < 4; ++mode) {
+    Vec3 r{}, u{}, f{};
+    if (!basis_for_mode(raw, mode, r, u, f)) continue;
+    float sc = 0.0f;
+    if (u.y > 0.5f) sc += 1.0f; // gravity sanity (level camera)
+    float s2best = 0.0f;
+    for (int k = 0; k < 3; ++k) {
+      if (!near3[k]) continue;
+      Vec2 sp{};
+      if (!w2s(near3[k]->pos, raw.pos, f, r, u, g_settings.fov, W, H, sp))
+        continue;
+      bool bottom = sp.x > 0.30f * W && sp.x < 0.70f * W &&
+                    sp.y > 0.50f * H && sp.y < 1.02f * H;
+      if (bottom) {
+        float s2 = 3.0f - std::fabs(sp.x - 0.5f * W) / (0.2f * W);
+        if (s2 > s2best) s2best = s2;
+      }
+    }
+    sc += s2best;
+    if (cur == mode) cur_sc = sc;
+    if (sc > best_sc) { best_sc = sc; best = mode; }
+  }
+  if (cur < 0) {
+    if (best_sc >= 3.0f) {
+      g_basis_mode = best;
+      nlog("[NZL] basis mode = %d (%s %s)\n", best, best < 2 ? "quat" : "rows",
+           (best & 1) ? "transposed" : "asis");
+    }
+  } else if (cur_sc < 1.0f && best_sc >= 3.5f && best != cur) {
+    g_basis_mode = best;
+    nlog("[NZL] basis mode -> %d (recalibrated)\n", best);
+  }
+}
 
 // Per-char fields via bulk batches (pos 12 B @+0x10, team 4 B @+0x38,
 // dead 1 B @+0xf0). 64 entries / 3 per char = 21 chars per round trip.
@@ -1538,7 +1705,18 @@ static DWORD WINAPI DataThreadProc(LPVOID) {
       // found) only re-discover every 2 minutes. The harvest keeps the set.
       if (chain.chars && (charsCache.refs.empty() || now - tRediscover > 120000)) {
         tRediscover = now;
-        refresh_list(mem, pid, chain.chars, chain.world, charsCache, now, 350);
+        // rev15: reference-binary EXACT walk first (array of structs,
+        // entry+0x30 -> entity). Blind discovery is only the fallback.
+        std::vector<uint64_t> rw;
+        uint32_t stride = 0;
+        if (reference_walk(mem, pid, chain.chars, rw, &stride)) {
+          nlog("[NZL] reference walk: %zu ents, stride 0x%x\n", rw.size(), stride);
+          charsCache.refs.swap(rw);
+          innerOff = -3; // already the real entity objects - never remap
+        } else {
+          nlog("[NZL] reference walk FAILED - discovery fallback\n");
+          refresh_list(mem, pid, chain.chars, chain.world, charsCache, now, 350);
+        }
       } else if (!chain.chars) {
         charsCache.ok = false;
       }
@@ -1557,7 +1735,7 @@ static DWORD WINAPI DataThreadProc(LPVOID) {
       if (charsCache.ok) {
         // Wrapper entries: resolve to the real entity objects once.
         if (innerOff == -2 ||
-            (innerOff < 0 && now - tInnerProbe > 30000)) {
+            (innerOff < 0 && innerOff != -3 && now - tInnerProbe > 30000)) {
           innerOff = probe_entity_inner(mem, pid, charsCache.refs);
           tInnerProbe = now;
         }
@@ -1795,6 +1973,16 @@ int main() {
       if (cam.ok && !charsRefs.empty())
         read_entities(mem, pid, charsRefs, cam, g_settings, &nameSnap, fpSnap, ents);
 
+      // rev15: calibrate the camera basis BEFORE projecting - the local
+      // player (nearest entity) must land bottom-center in third person.
+      if (cam.ok && !ents.empty()) {
+        calibrate_basis(cam, ents, SW, SH);
+        Vec3 br{}, bu{}, bf{};
+        if (g_basis_mode >= 0 && basis_for_mode(cam, g_basis_mode, br, bu, bf)) {
+          cam.right = br; cam.up = bu; cam.fwd = bf;
+        }
+      }
+
       // Project everything to screen (independent of any hover/aim state).
       if (cam.ok) {
         for (auto& e : ents) {
@@ -1958,6 +2146,19 @@ int main() {
           RECT d{px - 2, py - 2, px + 3, py + 3};
           FillRect(memDc, &d, db);
           DeleteObject(db);
+        }
+        // rev15: view-direction marker - radar rotates with the camera,
+        // up on the radar is where the camera looks.
+        {
+          HPEN ap = CreatePen(PS_SOLID, 2, RGB(230, 210, 80));
+          HGDIOBJ o2 = SelectObject(memDc, ap);
+          MoveToEx(memDc, cxr, cyr, nullptr);
+          LineTo(memDc, cxr, cyr - 26);
+          LineTo(memDc, cxr - 5, cyr - 19);
+          MoveToEx(memDc, cxr, cyr - 26, nullptr);
+          LineTo(memDc, cxr + 5, cyr - 19);
+          SelectObject(memDc, o2);
+          DeleteObject(ap);
         }
       }
 
