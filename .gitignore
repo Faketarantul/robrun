@@ -1,0 +1,10 @@
+build/
+nzl_settings.ini
+*.obj
+*.exe
+*.sys
+__pycache__/
+
+# shipped artifacts (delivered via dropbox)
+robrun-win64.zip
+ИНСТРУКЦИЯ.txt

@@ -1,0 +1,9 @@
+{
+  "version": "flicker",
+  "code": "DIAG",
+  "mod": "flicker",
+  "modRva": "",
+  "addr": "",
+  "win": "",
+  "log": "enum: 0 Drawn 1 Disabled 2 MissingFrame 3 InvalidCamera 4 CameraChanged 5 StaleFrame 6 NoEligible 7 NoPose 8 StalePose 9 Reanchor 10 Bounds\n[1128.81] drop 1375 ms, 63 frames, hidden=0 players=8 eligible=6 poses=6 fresh=6 frameAge=0 boneAge=27 fg=15560 attached=15560 first=Bounds cat: noFocus=0 iconic=0 hwndLost=0 otherWin=0 ghost=0 frameDt(min/mean/max): 18.9/21.9/25.8 ms sampler: rigs=7 att=5 acc=5 held=0 rej=0 rebind=0 exp=0 anchRej=0 boundsRej=6 cull=4 netCull=4 natFail=0 natRec=0 noBonesOnScreenFrames=0 fgStart: pid=15560 tid=15508 cls=\"UnityWndClass\" ttl=\"ROB RUN\" fgEnd: pid=15560 tid=15508 cls=\"UnityWndClass\" ttl=\"ROB RUN\" reasons: Bounds=63\n[1130.23] drop 667 ms, 28 frames, hidden=0 players=8 eligible=6 poses=5 fresh=5 frameAge=2 boneAge=20 fg=15560 attached=15560 first=Bounds cat: noFocus=0 iconic=0 hwndLost=0 otherWin=0 ghost=0 frameDt(min/mean/max): 20.9/23.6/26.5 ms sampler: rigs=7 att=1 acc=1 held=0 rej=0 rebind=0 exp=0 anchRej=0 boundsRej=5 cull=0 netCull=0 natFail=0 natRec=0 noBonesOnScreenFrames=0 fgStart: pid=15560 tid=15508 cls=\"UnityWndClass\" ttl=\"ROB RUN\" fgEnd: pid=15560 tid=15508 cls=\"UnityWndClass\" ttl=\"ROB RUN\" reasons: Bounds=28\n"
+}
