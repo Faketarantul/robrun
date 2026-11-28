@@ -101,7 +101,10 @@ inline constexpr uint32_t kOffCamFwd    = 0x54;
 // *(WorldEntitiesModel + 0x60) as an Il2Cpp array; each loot entry has
 // its position at +0x38 (12 B, 0x140004690: lea rcx,[rax+0x38]) and a
 // type/data pointer at +0xc0 (8 B). Cars list offset was not recovered.
-inline constexpr uint32_t kOffLootListInWorld = 0x60; // WorldEntitiesModel+0x60 -> loot array
+inline constexpr uint32_t kOffLootListInWorld = 0x28; // WEM+0x28 -> loot array
+// rev10: WEM+0x60 proved to be the CARS list (live harvest returned 17x
+// CarModel; their audit string says "carsList+0x60"). LootItemModel sits
+// at WEM+0x28 per their LootItemModel probe strings ("WEM+0x28,0x40").
 inline constexpr uint32_t kOffLootPos         = 0x38; // loot entry +0x38 -> Vec3
 inline constexpr uint32_t kOffLootType        = 0xc0; // loot entry +0xc0 -> u64 type/ptr
 inline constexpr uint32_t kOffCarsList        = 0;    // UNKNOWN -> gated

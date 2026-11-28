@@ -182,7 +182,9 @@ static bool known_klass(const char* n) {
     "BattleCharacterModel", "BattleEntitiesModel", "IBattleEntitiesModel",
     "GameModel", "GlobalModel", "CharacterTransformModel", "CameraModel",
     "LootEntityModel", "LootNodeEntityModel", "RandomLootEntityModel",
-    "StaticLootEntityModel", "VehicleLootEntityModel", "PlayerClientModel", 0};
+    "StaticLootEntityModel", "VehicleLootEntityModel", "PlayerClientModel",
+    "LootItemModel", "ItemModel", "ItemEntityModel", "WorldItemEntityModel",
+    "SupplyModel", "CarModel", "VehicleModel", "VehicleEntityModel", 0};
   for (int i = 0; kKnown[i]; ++i)
     if (std::strcmp(n, kKnown[i]) == 0) return true;
   return false;
@@ -493,17 +495,77 @@ static int loot_category_of(const char* s) {
 // whose value DIFFERS per entity (that is a player name) and for the loot
 // type-id string anchored on the known item-id vocabulary. Offsets are
 // proven at runtime, never guessed.
+// Live camera state, written by the render loop each frame, used by the
+// background probes (position validation) and loot distance.
+static Vec3 g_camPos;
+static volatile LONG g_camOk = 0;
+
 struct FieldProbe {
   int name_off = -1;  // entity name string ptr offset
   int type_off = -1;  // loot type string ptr offset
+  int pos_off = -1;   // entity position Vector3 offset (dynamic, validated)
   int name_tries = 0;
   int type_tries = 0;
+  int pos_tries = 0;
 };
 
 static void probe_fields(IMemory& m, uint32_t pid,
                          const std::vector<uint64_t>& ents,
                          const std::vector<uint64_t>& loot,
                          FieldProbe& fp) {
+  // POS: a Vector3 field that puts every sampled entity within 800 world
+  // units of the live camera. Validated dynamically - the static
+  // kOffCharPos is only a fallback (standing rule: no invented offsets).
+  if (fp.pos_off < 0 && fp.pos_tries < 6 && ents.size() >= 2 &&
+      InterlockedCompareExchange(&g_camOk, 0, 0)) {
+    ++fp.pos_tries;
+    static const uint64_t kCands[] = {0x08, 0x10, 0x18, 0x20, 0x28, 0x30,
+                                      0x38, 0x40, 0x48, 0x50, 0x58, 0x60,
+                                      0x68, 0x70, 0x78, 0x588};
+    const int NC = (int)(sizeof(kCands) / sizeof(kCands[0]));
+    Vec3 cam = g_camPos;
+    int hits[16] = {};
+    int near_[16] = {};
+    int tot[16] = {};
+    size_t nent = ents.size() < 32 ? ents.size() : 32;
+    for (size_t g = 0; g < nent; g += 4) {
+      size_t n = (nent - g > 4) ? 4 : (nent - g);
+      uint8_t buf[4 * 16 * 12] = {};
+      std::vector<BulkReq> reqs;
+      reqs.reserve(n * NC);
+      for (size_t k = 0; k < n; ++k)
+        for (int c = 0; c < NC; ++c)
+          reqs.push_back({ents[g + k] + kCands[c], (uint32_t)((k * NC + c) * 12), 12});
+      if (!m.bulk_read(pid, reqs, (uint32_t)(n * NC * 12), buf)) continue;
+      for (size_t k = 0; k < n; ++k) {
+        for (int c = 0; c < NC; ++c) {
+          Vec3 v{};
+          std::memcpy(&v, buf + (k * NC + c) * 12, 12);
+          if (!finite(v)) continue;
+          ++tot[c];
+          float d = length(sub(v, cam));
+          if (d < 1500.0f) ++hits[c];
+          if (d < 50.0f) ++near_[c]; // the local player sits at the camera
+        }
+      }
+    }
+    int best_c = -1, best_n = 0;
+    for (int c = 0; c < NC; ++c)
+      if (tot[c] >= 2 && hits[c] * 4 >= tot[c] * 3 && near_[c] >= 1 &&
+          hits[c] > best_n) {
+        best_n = hits[c];
+        best_c = c;
+      }
+    if (best_c >= 0) {
+      fp.pos_off = (int)kCands[best_c];
+      std::printf("[NZL] pos field @+%#x (%d/%d near, %d at camera)\n",
+                  (unsigned)fp.pos_off, best_n, tot[best_c], near_[best_c]);
+    } else if (fp.pos_tries >= 6) {
+      fp.pos_off = (int)kOffCharPos;
+      std::printf("[NZL] pos field not found - using static +%#x (check draws)\n",
+                  (unsigned)kOffCharPos);
+    }
+  }
   // NAME: same-offset strings on >=2 entities, differing contents.
   if (fp.name_off < 0 && fp.name_tries < 4 && ents.size() >= 2) {
     ++fp.name_tries;
@@ -551,15 +613,44 @@ static void probe_fields(IMemory& m, uint32_t pid,
 }
 
 // The reference walk shows entity lists of WRAPPER entries (entry+0x30 ->
-// BattleCharacterEntityModel). If the sampled entries are not known
-// entity classes, find the inner-object field once and remap the refs so
-// every downstream field offset (pos/team/dead/name) lands on the real
-// entity object instead of the wrapper.
+// BattleCharacterEntityModel). Resolution order: the documented +0x30
+// inner object first (source data from the reference reader), then the
+// direct entry, then a scan of 0x08..0x60 for a known entity class.
 static int probe_entity_inner(IMemory& m, uint32_t pid,
                               const std::vector<uint64_t>& refs) {
   if (refs.size() < 2) return -1;
-  char nm[40] = {};
-  if (klass_name(m, pid, refs[0], nm, 40) && known_klass(nm)) return 0;
+  char outer[40] = {};
+  bool outer_known = klass_name(m, pid, refs[0], outer, 40) && known_klass(outer);
+  {
+    static ULONGLONG t_db = 0;
+    ULONGLONG now = GetTickCount64();
+    if (now - t_db > 5000) {
+      t_db = now;
+      uint64_t inner30 = 0;
+      char inm[40] = {};
+      m.read(pid, refs[0] + 0x30, &inner30, 8);
+      bool has30 = canonical_ref(inner30) && klass_name(m, pid, inner30, inm, 40);
+      std::printf("[NZL] ents: %zu refs, klass=%s, +0x30 -> %s%s\n",
+                  refs.size(), outer_known ? outer : "?",
+                  has30 ? inm : "(none)", outer_known ? "" : " [outer unknown]");
+    }
+  }
+  // (1) documented entry+0x30 -> entity object
+  {
+    uint64_t p0 = 0, p1 = 0;
+    if (m.read(pid, refs[0] + 0x30, &p0, 8) && canonical_ref(p0) &&
+        m.read(pid, refs[1] + 0x30, &p1, 8) && canonical_ref(p1)) {
+      char a[40] = {}, b[40] = {};
+      if (klass_name(m, pid, p0, a, 40) && klass_name(m, pid, p1, b, 40) &&
+          std::strcmp(a, b) == 0 && known_klass(a)) {
+        std::printf("[NZL] entity wrapper: +0x30 -> %s\n", a);
+        return 0x30;
+      }
+    }
+  }
+  // (2) the entries themselves are the entity objects
+  if (outer_known) return 0;
+  // (3) scan for a known inner object
   for (uint64_t off = 0x08; off <= 0x60; off += 8) {
     uint64_t p0 = 0, p1 = 0;
     if (!m.read(pid, refs[0] + off, &p0, 8) || !canonical_ref(p0)) continue;
@@ -593,7 +684,7 @@ static void remap_entities(IMemory& m, uint32_t pid, int inner_off,
 // list layouts and inline struct arrays where shape-based discovery
 // cannot win. Uses a klass->name cache so candidate checks stay cheap.
 static bool harvest_refs(IMemory& m, uint32_t pid, uint64_t root1, uint64_t root2,
-                         std::vector<uint64_t>& out) {
+                         std::vector<uint64_t>& out, bool loot_mode = false) {
   struct KC { uint64_t klass; char name[40]; };
   std::vector<KC> kcache;
   auto name_of = [&](uint64_t obj, char* out_name) -> bool {
@@ -636,6 +727,13 @@ static bool harvest_refs(IMemory& m, uint32_t pid, uint64_t root1, uint64_t root
         if (++checks > 32) break;
         char nm[40] = {};
         if (!name_of(cand, nm)) continue;
+        if (loot_mode) {
+          // Loot harvest must not collect cars/characters (their classes
+          // matched first in rev9 and poisoned the loot ESP).
+          if (!std::strstr(nm, "Loot") && !std::strstr(nm, "Item") &&
+              !std::strstr(nm, "Supply") && !std::strstr(nm, "Pickup"))
+            continue;
+        }
         if (!kn[0]) std::memcpy(kn, nm, 40);
         else if (std::strcmp(kn, nm) != 0) continue;
         grp.push_back(cand);
@@ -693,9 +791,12 @@ struct Entity {
 static void read_entities(IMemory& m, uint32_t pid, const std::vector<uint64_t>& chars,
                           const Camera& cam, const Settings& s,
                           const std::vector<std::array<char, 24>>* names,
+                          const FieldProbe& fp,
                           std::vector<Entity>& out) {
   out.clear();
   out.reserve(chars.size());
+  // Dynamic probed offsets win; static config offsets are the fallback.
+  const uint64_t pos_off = fp.pos_off >= 0 ? (uint64_t)fp.pos_off : kOffCharPos;
   size_t i = 0;
   while (i < chars.size()) {
     size_t n = (chars.size() - i > 21) ? 21 : (chars.size() - i);
@@ -705,7 +806,7 @@ static void read_entities(IMemory& m, uint32_t pid, const std::vector<uint64_t>&
     for (size_t k = 0; k < n; ++k) {
       uint64_t ch = chars[i + k];
       if (!ch) continue;
-      reqs.push_back({ch + kOffCharPos, (uint32_t)(k * 17), 12});
+      reqs.push_back({ch + pos_off, (uint32_t)(k * 17), 12});
       reqs.push_back({ch + kOffCharTeam, (uint32_t)(k * 17 + 12), 4});
       reqs.push_back({ch + kOffCharDead, (uint32_t)(k * 17 + 16), 1});
     }
@@ -816,7 +917,7 @@ static void refresh_loot(IMemory& m, uint32_t pid, const Chain& c,
   if (!refresh_list(m, pid, arr, c.world, cache, now, ms)) {
     // Fallback harvest for unknown loot list layouts (Dictionary etc.).
     std::vector<uint64_t> hv;
-    if (harvest_refs(m, pid, arr, c.world, hv)) {
+    if (harvest_refs(m, pid, arr, c.world, hv, true)) {
       cache.refs.swap(hv);
       cache.ok = true;
       cache.li.shape = -1;
@@ -1042,11 +1143,10 @@ struct Snapshot {
   std::vector<uint64_t> chars;
   std::vector<std::array<char, 24>> names;
   std::vector<LootItem> loot;
+  FieldProbe fp{};
 };
 static CRITICAL_SECTION g_snapCs;
 static Snapshot g_snap;
-static Vec3 g_camPos;              // last camera pos (for loot distance)
-static volatile LONG g_camOk = 0;
 
 static DWORD WINAPI DataThreadProc(LPVOID) {
   IMemory& mem = *g_scan.mem;
@@ -1131,19 +1231,19 @@ static DWORD WINAPI DataThreadProc(LPVOID) {
         refresh_list(mem, pid, chain.chars, chain.world, charsCache, now, 350);
       else
         charsCache.ok = false;
-      if ((!charsCache.ok || charsCache.refs.empty()) &&
-          now - tHarvest > 2000) {
+      if (charsCache.refs.empty() && now - tHarvest > 2000) {
         // Fallback: harvest entity refs out of the container blobs
-        // (Dictionary / unknown list layouts). Throttled to 2 s.
+        // (Dictionary / unknown list layouts). Throttled to 2 s and only
+        // while no refs are known, so a working set stays stable.
         tHarvest = now;
         std::vector<uint64_t> hv;
         if (harvest_refs(mem, pid, chain.chars, chain.world, hv)) {
           charsCache.refs.swap(hv);
-          charsCache.ok = true;
           innerOff = -2;
         }
       }
-      if (charsCache.ok && !charsCache.refs.empty()) {
+      charsCache.ok = !charsCache.refs.empty();
+      if (charsCache.ok) {
         // Wrapper entries: resolve to the real entity objects once.
         if (innerOff == -2 ||
             (innerOff < 0 && now - tInnerProbe > 30000)) {
@@ -1172,6 +1272,7 @@ static DWORD WINAPI DataThreadProc(LPVOID) {
     g_snap.chars = charsCache.refs;
     g_snap.names = entNames;
     g_snap.loot = lootItems;
+    g_snap.fp = fp;
     LeaveCriticalSection(&g_snapCs);
     Sleep(120);
   }
@@ -1355,12 +1456,14 @@ int main() {
       std::vector<uint64_t> charsRefs;
       std::vector<std::array<char, 24>> nameSnap;
       std::vector<LootItem> lootItems;
+      FieldProbe fpSnap{};
       EnterCriticalSection(&g_snapCs);
       chain = g_snap.chain;
       g_chain_ok = g_snap.chain_ok;
       charsRefs = g_snap.chars;
       nameSnap = g_snap.names;
       lootItems = g_snap.loot;
+      fpSnap = g_snap.fp;
       LeaveCriticalSection(&g_snapCs);
 
       Camera cam{};
@@ -1372,7 +1475,7 @@ int main() {
 
       std::vector<Entity> ents;
       if (cam.ok && !charsRefs.empty())
-        read_entities(mem, pid, charsRefs, cam, g_settings, &nameSnap, ents);
+        read_entities(mem, pid, charsRefs, cam, g_settings, &nameSnap, fpSnap, ents);
 
       // Project everything to screen (independent of any hover/aim state).
       if (cam.ok) {
