@@ -317,7 +317,37 @@ static int score_list(IMemory& m, uint32_t pid, const ListInfo& li,
     if (!canonical_ref(s[i])) continue;
     if (klass_name(m, pid, s[i], names[i], 40)) ++valid;
   }
-  if (valid < 2) return -1;
+  if (valid < 2) {
+    // rev14: reference-binary FIELD signature (nzl_overlay.exe offsets
+    // table @0x140006fc7): entry+0x38 = team (small int), +0xf0 = dead
+    // flag (0/1 byte), +0x10 = position (vec3 or a pointer). Accepts the
+    // real list even when IL2CPP class names do not resolve on the
+    // entries (struct arrays / wrapper objects) - which is exactly why
+    // tests #7/#8 rejected every shape and ESP found 0 entities.
+    int good = 0;
+    for (uint32_t i = 0; i < n; ++i) {
+      if (!s[i] || !canonical_ref(s[i])) continue;
+      uint32_t team = 0xffffffffu;
+      uint8_t dead = 0xff;
+      if (!m.read(pid, s[i] + kOffCharTeam, &team, 4)) continue;
+      if (!m.read(pid, s[i] + kOffCharDead, &dead, 1)) continue;
+      if (team >= 64u || dead > 1u) continue;
+      uint64_t raw = 0;
+      if (!m.read(pid, s[i] + kOffCharPos, &raw, 8)) continue;
+      Vec3 p{};
+      std::memcpy(&p, &raw, 8);
+      Vec3 pz{};
+      if (m.read(pid, s[i] + kOffCharPos + 8, &pz, 4)) p.z = pz.x;
+      bool ok_pos = finite(p) && p.x > -4000.f && p.x < 4000.f &&
+                    p.y > -4000.f && p.y < 4000.f &&
+                    p.z > -4000.f && p.z < 4000.f &&
+                    !(std::fabs(p.x) < 0.01f && std::fabs(p.y) < 0.01f &&
+                      std::fabs(p.z) < 0.01f);
+      if (!ok_pos && canonical_ref(raw)) ok_pos = true; // ptr at +0x10
+      if (ok_pos) ++good;
+    }
+    return good >= 2 ? 20 + good * 5 : -1;
+  }
   int same = 0;
   for (uint32_t i = 0; i < n; ++i)
     for (uint32_t j = i + 1; j < n; ++j)
@@ -354,6 +384,7 @@ static bool find_entity_list(IMemory& m, uint32_t pid, uint64_t root1,
     if (!base) return;
     for (int sh = 0; sh < 5; ++sh) {
       if (scored > 20 && best > 0) return; // rev12: RTT budget
+      if ((scored & 7) == 0) Sleep(0); // rev14: never starve the render thread
       ListInfo li{};
       if (!try_shape(m, pid, base, sh, li)) continue;
       ++tried;
@@ -384,7 +415,9 @@ static bool find_entity_list(IMemory& m, uint32_t pid, uint64_t root1,
     }
   }
   if (best < 30 && root2) {
+    int walk = 0;
     for (uint64_t off = 0; off <= 0x180; off += 8) {
+      if ((++walk & 15) == 0) Sleep(0); // rev14: yield for the render thread
       uint64_t p = 0;
       if (!m.read(pid, root2 + off, &p, 8)) continue;
       if (canonical_ref(p)) consider(p, (uint32_t)off);
@@ -580,63 +613,46 @@ static void probe_fields(IMemory& m, uint32_t pid,
   // Paths, most likely first per the RobRun RE (record pos +0x588):
   //   ptr(+A) -> ptr(+B) -> vec3(+C), ptr(+A) -> vec3(+B), vec3(+A).
   // Full per-candidate table (plaus/tot, spread, near) goes to the log.
-  if (fp.pos_off < 0 && fp.pos_tries < 8 && ents.size() >= 2) {
+  // POS (rev14): offsets come from the REFERENCE BINARY (nzl_overlay.exe
+  // offsets table @0x140006fc7: entry+0x10 = position). No more blind
+  // scanning - it starved the render (lock contention, 6 fps). A cheap
+  // live verifier picks the correct interpretation of +0x10:
+  //   1) direct Vector3 at +0x10          (reference table)
+  //   2) ptr(+0x10) -> Vector3(+0x38)     (Transform position)
+  //   3) ptr(+0x58) -> Vector3(+0x10)     (CharacterTransformModel)
+  //   4) ptr(+0x58) -> Vector3(+0x38)
+  if (fp.pos_off < 0 && fp.pos_tries < 3 && ents.size() >= 2) {
     if (!InterlockedCompareExchange(&g_camOk, 0, 0)) {
       static ULONGLONG t_wait = 0;
       ULONGLONG nw = GetTickCount64();
       if (nw - t_wait > 10000) {
         t_wait = nw;
-        nlog("[NZL] pos probe WAITING: camera not ready (needs chain+cam read)\n");
+        nlog("[NZL] pos verify WAITING: camera not ready\n");
       }
     } else {
       ++fp.pos_tries;
       Vec3 cam = g_camPos;
-      struct Cand { uint8_t n; uint32_t off[3]; };
-      std::vector<Cand> cands;
-      // Two-level paths through the model fields (+0x10 private model /
-      // +0x58 CharacterTransformModel) first - the RE record lives deep.
-      for (uint32_t a : {0x10u, 0x58u})
-        for (uint32_t b : {0x10u, 0x18u, 0x20u, 0x28u, 0x30u, 0x38u})
-          for (uint32_t c : {0x10u, 0x20u, 0x30u, 0x38u, 0x40u, 0x80u,
-                             0x90u, 0x588u}) {
-            Cand cd{}; cd.n = 3; cd.off[0] = a; cd.off[1] = b; cd.off[2] = c;
-            cands.push_back(cd);
-          }
-      // One-level paths through every pointer field of the fieldmap.
-      for (uint32_t a : {0x10u, 0x18u, 0x20u, 0x28u, 0x30u, 0x40u, 0x48u,
-                         0x50u, 0x58u})
-        for (uint32_t d : {0x10u, 0x20u, 0x28u, 0x30u, 0x38u, 0x40u, 0x80u,
-                           0x90u, 0x98u, 0x588u}) {
-          Cand cd{}; cd.n = 2; cd.off[0] = a; cd.off[1] = d;
-          cands.push_back(cd);
-        }
-      // Direct offsets (incl. +0x588 record case).
-      for (uint32_t a : {0x08u, 0x10u, 0x18u, 0x20u, 0x28u, 0x30u, 0x38u,
-                         0x40u, 0x48u, 0x50u, 0x58u, 0x60u, 0x68u, 0x70u,
-                         0x78u, 0x588u}) {
-        Cand cd{}; cd.n = 1; cd.off[0] = a;
-        cands.push_back(cd);
-      }
-      const int NC = (int)cands.size();
-      size_t nent = ents.size() < 24 ? ents.size() : 24;
-      std::vector<int> plaus(NC, 0), tots(NC, 0), nears(NC, 0);
-      std::vector<float> mnx(NC, 1e9f), mny(NC, 1e9f), mnz(NC, 1e9f);
-      std::vector<float> mxx(NC, -1e9f), mxy(NC, -1e9f), mxz(NC, -1e9f);
+      const int NC = 4;
+      const uint32_t o0[NC] = { 0x10u, 0x10u, 0x58u, 0x58u };
+      const int d1[NC] = { -1, 0x38, 0x10, 0x38 };
+      const char* tag[NC] = {
+        "+10 direct (reference)", "+10->+38 (transform)",
+        "+58->+10 (transform model)", "+58->+38 (transform model)" };
+      int plaus[NC] = {}, tots[NC] = {}, nears[NC] = {};
+      float mnx[NC] = {1e9f,1e9f,1e9f,1e9f}, mny[NC] = {1e9f,1e9f,1e9f,1e9f};
+      float mnz[NC] = {1e9f,1e9f,1e9f,1e9f};
+      float mxx[NC] = {-1e9f,-1e9f,-1e9f,-1e9f}, mxy[NC] = {-1e9f,-1e9f,-1e9f,-1e9f};
+      float mxz[NC] = {-1e9f,-1e9f,-1e9f,-1e9f};
+      size_t nent = ents.size() < 8 ? ents.size() : 8;
       for (size_t e = 0; e < nent; ++e) {
         for (int c = 0; c < NC; ++c) {
-          Vec3 v{};
-          bool ok = false;
-          if (cands[c].n == 1) {
-            ok = m.read(pid, ents[e] + cands[c].off[0], &v, 12);
+          Vec3 v{}; bool ok = false;
+          if (d1[c] < 0) {
+            ok = m.read(pid, ents[e] + o0[c], &v, 12);
           } else {
             uint64_t p = 0;
-            ok = m.read(pid, ents[e] + cands[c].off[0], &p, 8) && canonical_ref(p);
-            if (ok && cands[c].n == 3) {
-              uint64_t q = 0;
-              ok = m.read(pid, p + cands[c].off[1], &q, 8) && canonical_ref(q);
-              p = q;
-            }
-            if (ok) ok = m.read(pid, p + cands[c].off[cands[c].n - 1], &v, 12);
+            ok = m.read(pid, ents[e] + o0[c], &p, 8) && canonical_ref(p) &&
+                 m.read(pid, p + (uint64_t)d1[c], &v, 12);
           }
           if (!ok || !finite(v)) continue;
           ++tots[c];
@@ -655,52 +671,40 @@ static void probe_fields(IMemory& m, uint32_t pid,
       auto spread_of = [&](int c) {
         return length(Vec3{mxx[c] - mnx[c], mxy[c] - mny[c], mxz[c] - mnz[c]});
       };
-      char cline[2400];
-      int cp = 0;
-      cline[0] = 0;
-      for (int c = 0; c < NC && cp < 2200; ++c) {
-        if (tots[c] < 2) continue;
-        char tag[44];
-        if (cands[c].n == 1)
-          std::snprintf(tag, sizeof(tag), "+%x", cands[c].off[0]);
-        else if (cands[c].n == 2)
-          std::snprintf(tag, sizeof(tag), "+%x->+%x",
-                        cands[c].off[0], cands[c].off[1]);
-        else
-          std::snprintf(tag, sizeof(tag), "+%x->+%x->+%x", cands[c].off[0],
-                        cands[c].off[1], cands[c].off[2]);
-        cp += std::snprintf(cline + cp, sizeof(cline) - cp, " %s:%d/%d,s%.0f,n%d",
-                            tag, plaus[c], tots[c], (double)spread_of(c), nears[c]);
-      }
-      nlog("[NZL] pos probe try %d cam=(%.0f,%.0f,%.0f) plaus/tot,spread,near:%s\n",
-           fp.pos_tries, (double)cam.x, (double)cam.y, (double)cam.z, cline);
+      nlog("[NZL] pos verify try %d cam=(%.0f,%.0f,%.0f) "
+           "direct:%d/%d s%.0f n%d | d38:%d/%d s%.0f n%d | "
+           "58d10:%d/%d s%.0f n%d | 58d38:%d/%d s%.0f n%d\n",
+           fp.pos_tries, (double)cam.x, (double)cam.y, (double)cam.z,
+           plaus[0], tots[0], (double)spread_of(0), nears[0],
+           plaus[1], tots[1], (double)spread_of(1), nears[1],
+           plaus[2], tots[2], (double)spread_of(2), nears[2],
+           plaus[3], tots[3], (double)spread_of(3), nears[3]);
+      // Selection: >=2 plausible reads, real spread (map-scale field) or
+      // everyone clustered around the camera (match spawn).near is a soft
+      // tiebreak only - when the camera reads near the world origin the
+      // garbage zeroes also look "near".
       int best_c = -1;
-      float best_sp = 0;
+      float best_score = -1;
       for (int c = 0; c < NC; ++c) {
-        if (plaus[c] < 6 || tots[c] < 6) continue;
+        if (plaus[c] < 2 || tots[c] < 2) continue;
         float sp = spread_of(c);
-        if (sp < 40.0f) continue;              // constant field
-        if (nears[c] < 1 || nears[c] > 4) continue; // local player count
-        if (sp > best_sp) { best_sp = sp; best_c = c; }
+        bool clustered = sp < 30.0f && nears[c] >= (int)nent - 1 && nears[c] >= 2;
+        if (sp < 30.0f && !clustered) continue;
+        float sc = (float)plaus[c] * 10.0f + (sp >= 30.0f ? 60.0f : 20.0f) +
+                   (float)nears[c] * 3.0f;
+        if (sc > best_score) { best_score = sc; best_c = c; }
       }
       if (best_c >= 0) {
-        fp.pos_off = (int)cands[best_c].off[0];
-        fp.pos_deref = cands[best_c].n >= 2 ? (int)cands[best_c].off[1] : -1;
-        fp.pos_deref2 = cands[best_c].n >= 3 ? (int)cands[best_c].off[2] : -1;
-        nlog("[NZL] pos path +%#x%s%s (spread %.0f, %d near)\n",
-             (unsigned)fp.pos_off,
-             fp.pos_deref < 0 ? "" : "->+",
-             fp.pos_deref < 0 ? "" : std::to_string(fp.pos_deref).c_str(),
-             (double)best_sp, nears[best_c]);
-        if (fp.pos_deref2 >= 0)
-          nlog("[NZL] pos path depth 3, second deref +%#x\n",
-               (unsigned)fp.pos_deref2);
-      } else if (fp.pos_tries >= 8) {
+        fp.pos_off = (int)o0[best_c];
+        fp.pos_deref = d1[best_c];
+        fp.pos_deref2 = -1;
+        nlog("[NZL] pos path = %s (spread %.0f, %d near)\n", tag[best_c],
+             (double)spread_of(best_c), nears[best_c]);
+      } else if (fp.pos_tries >= 3) {
         fp.pos_off = (int)kOffCharPos;
         fp.pos_deref = -1;
         fp.pos_deref2 = -1;
-        nlog("[NZL] pos path NOT found after %d tries - using static +%#x\n",
-             fp.pos_tries, (unsigned)kOffCharPos);
+        nlog("[NZL] pos verify inconclusive - reference default +0x10 direct\n");
       }
     }
   }
@@ -1355,6 +1359,41 @@ static void do_aim(const Settings& s, const Camera& cam, const std::vector<Entit
 // ---------------------------------------------------------------- attach
 static bool g_chain_ok = false;
 
+// rev14 (test #8): the menu is an overlay over the game - the cursor
+// must stay INSIDE the game window while it is open. Without a clip the
+// mouse flies off to the second monitor and the game is unplayable.
+static HWND g_gameWin = 0;
+static LONG g_gameWinArea = 0;
+static BOOL CALLBACK enum_game_win(HWND h, LPARAM lp) {
+  DWORD wpid = 0;
+  GetWindowThreadProcessId(h, &wpid);
+  if (wpid != (DWORD)lp || !IsWindowVisible(h)) return TRUE;
+  RECT rc{};
+  GetClientRect(h, &rc);
+  LONG a = (rc.right - rc.left) * (rc.bottom - rc.top);
+  if (a > g_gameWinArea) { g_gameWinArea = a; g_gameWin = h; }
+  return TRUE;
+}
+static void clip_cursor_to_game() {
+  static uint32_t tpid = 0;
+  uint32_t pid = find_pid(L"ROB RUN.exe");
+  if (!pid) return;
+  if (pid != tpid || !IsWindow(g_gameWin)) {
+    tpid = pid;
+    g_gameWin = 0;
+    g_gameWinArea = 0;
+    EnumWindows(enum_game_win, (LPARAM)pid);
+  }
+  if (!g_gameWin) return;
+  RECT rc{};
+  GetClientRect(g_gameWin, &rc);
+  POINT tl{rc.left, rc.top}, br{rc.right, rc.bottom};
+  ClientToScreen(g_gameWin, &tl);
+  ClientToScreen(g_gameWin, &br);
+  RECT clip{tl.x, tl.y, br.x, br.y};
+  ClipCursor(&clip);
+}
+
 // Full kernel heap scan for the Game instance (validated by klass
 // headers on every chain hop). Pages the scan until found, the heap is
 // exhausted, or `stop` is raised. Used at attach AND to reconnect after
@@ -1704,13 +1743,16 @@ int main() {
         if (g_menu.open) ex &= ~WS_EX_TRANSPARENT;
         else ex |= WS_EX_TRANSPARENT;
         SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex);
-        if (g_menu.open) ClipCursor(nullptr); // free the mouse immediately
+        if (g_menu.open) clip_cursor_to_game(); // keep the mouse inside the game (rev14)
       }
       prevMenuKey = mk;
 
-      // Free Cursor: the game clips the cursor to the screen centre every
-      // frame (mouse-look); release the clip so the mouse stays movable.
-      if (g_menu.open || g_settings.free_cursor) ClipCursor(nullptr);
+      // Cursor policy (rev14): menu open -> the mouse is CLIPPED to the
+      // game window (an overlay menu needs the cursor, but it must never
+      // escape to another monitor - test #8). free_cursor (explicit
+      // setting) still releases the clip when the menu is closed.
+      if (g_menu.open) clip_cursor_to_game();
+      else if (g_settings.free_cursor) ClipCursor(nullptr);
 
       // Game liveness: exit (and unload driver) when ROB RUN closes.
       if (tFrame - tLastAlive > 2000) {

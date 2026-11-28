@@ -27,6 +27,18 @@ regenerate: see README "Recovery").
 
 These are in `include/nzl/config.h` and used directly by the overlay.
 
+## rev14 corroboration (offsets table @0x140006fc7)
+
+The full offsets table init (`mov dword [rbp+0x20..0x70], IMM` in
+`nzl_overlay.exe` main) confirms every value above: `0xd8, 0xd0, 0x10,
+0x90, 0x60, 0x358, 0x18, 0x18, 0x20, 0x18, 0x38(team), 0x58(name),
+0xf0(dead), 0x10(pos), 0x14, 0x18, 0x10, 0x3c/0x48/0x54 (cam basis)`.
+Tests #7/#8 found 0 entities NOT because the offsets were wrong but
+because discovery's `score_list` demanded resolvable IL2CPP class names
+on the list entries and rejected the real list. rev14 adds a
+reference-binary FIELD-signature fallback (team<64, dead<=1, pos vec3
+or ptr at +0x10) so the known-layout list is accepted directly.
+
 ## Still gated (config.h = 0, feature skipped with a visible message)
 
 ### kOffCharStats / kOffCharHealth / kOffCharArmor — HP + armor ESP
