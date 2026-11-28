@@ -1240,7 +1240,121 @@ struct Entity {
   Vec2 screen{};
   bool onscreen = false;
   char name[24] = {};
+  // rev17 (metadata-verified): hp/armor/role
+  float hp = 0, hpMax = 0;
+  bool hasArmor = false;
+  uint32_t role = 0xFFFFFFFF;
 };
+
+// rev17: fill hp/armor/role using the class layouts from
+// global-metadata.dat (see include/nzl/config.h). Three bulk rounds per
+// batch of entities; every value is sanity-checked - on any doubt the
+// field stays 0 and simply is not drawn.
+static void enrich_entities(IMemory& m, uint32_t pid, std::vector<Entity>& out) {
+  auto sane_hp = [](float cur, float mx) {
+    return mx > 0.5f && mx < 1.0e6f && cur > -2.0f && cur < mx * 3.0f + 64.0f;
+  };
+  auto f32v = [](const uint8_t* p) { float v; std::memcpy(&v, p, 4); return v; };
+  auto u32v = [](const uint8_t* p) { uint32_t v; std::memcpy(&v, p, 4); return v; };
+  size_t i = 0;
+  while (i < out.size()) {
+    size_t n = (out.size() - i > 21) ? 21 : (out.size() - i);
+    uint64_t dataP[21] = {}, cfgP[21] = {}, pmP[21] = {};
+    // round 1: Data / Config / PrivateModel pointers
+    {
+      std::vector<BulkReq> r;
+      r.reserve(n * 3);
+      for (size_t k = 0; k < n; ++k) {
+        r.push_back({out[i + k].addr + kOffEntData, (uint32_t)(k * 24), 8});
+        r.push_back({out[i + k].addr + kOffEntConfig, (uint32_t)(k * 24 + 8), 8});
+        r.push_back({out[i + k].addr + kOffEntPrivateM, (uint32_t)(k * 24 + 16), 8});
+      }
+      uint8_t b[21 * 24] = {};
+      if (!m.bulk_read(pid, r, (uint32_t)(n * 24), b)) { i += n; continue; }
+      for (size_t k = 0; k < n; ++k) {
+        std::memcpy(&dataP[k], b + k * 24, 8);
+        std::memcpy(&cfgP[k], b + k * 24 + 8, 8);
+        std::memcpy(&pmP[k], b + k * 24 + 16, 8);
+      }
+    }
+    uint64_t privDataP[21] = {}, commonP[21] = {}, healthM[21] = {};
+    uint32_t maxCfg[21] = {};
+    float armorPm[21] = {};
+    // round 2: PrivateData ptr, CommonData ptr, MaxHealth, Armor, HealthModel ptr
+    {
+      std::vector<BulkReq> r;
+      r.reserve(n * 5);
+      for (size_t k = 0; k < n; ++k) {
+        if (canonical_ref(dataP[k])) {
+          r.push_back({dataP[k] + kOffDataPrivate, (uint32_t)(k * 40), 8});
+          r.push_back({dataP[k] + kOffDataCommon, (uint32_t)(k * 40 + 8), 8});
+        }
+        if (canonical_ref(cfgP[k]))
+          r.push_back({cfgP[k] + kOffCfgMaxHealth, (uint32_t)(k * 40 + 16), 4});
+        if (canonical_ref(pmP[k])) {
+          r.push_back({pmP[k] + kOffPrivMArmor, (uint32_t)(k * 40 + 20), 4});
+          r.push_back({pmP[k] + kOffPrivMHealth, (uint32_t)(k * 40 + 24), 8});
+        }
+      }
+      uint8_t b[21 * 40] = {};
+      if (r.empty() || !m.bulk_read(pid, r, (uint32_t)(n * 40), b)) { i += n; continue; }
+      for (size_t k = 0; k < n; ++k) {
+        std::memcpy(&privDataP[k], b + k * 40, 8);
+        std::memcpy(&commonP[k], b + k * 40 + 8, 8);
+        std::memcpy(&maxCfg[k], b + k * 40 + 16, 4);
+        std::memcpy(&armorPm[k], b + k * 40 + 20, 4);
+        std::memcpy(&healthM[k], b + k * 40 + 24, 8);
+      }
+    }
+    // round 3: Health value, Role, HealthModel cur/max, CommonData.IsDead
+    {
+      std::vector<BulkReq> r;
+      r.reserve(n * 5);
+      for (size_t k = 0; k < n; ++k) {
+        if (canonical_ref(privDataP[k]))
+          r.push_back({privDataP[k] + kOffPrivDataHealth, (uint32_t)(k * 24), 4});
+        if (canonical_ref(commonP[k])) {
+          r.push_back({commonP[k] + kOffCommonRole, (uint32_t)(k * 24 + 4), 4});
+          r.push_back({commonP[k] + kOffCommonIsDead, (uint32_t)(k * 24 + 8), 1});
+        }
+        if (canonical_ref(healthM[k])) {
+          r.push_back({healthM[k] + kOffHealthCur, (uint32_t)(k * 24 + 12), 4});
+          r.push_back({healthM[k] + kOffHealthMax, (uint32_t)(k * 24 + 16), 4});
+        }
+      }
+      uint8_t b[21 * 24] = {};
+      if (r.empty() || !m.bulk_read(pid, r, (uint32_t)(n * 24), b)) { i += n; continue; }
+      for (size_t k = 0; k < n; ++k) {
+        Entity& e = out[i + k];
+        float hmCur = f32v(b + k * 24 + 12);
+        float hmMax = f32v(b + k * 24 + 16);
+        float cur = 0, mx = 0;
+        if (canonical_ref(healthM[k]) && sane_hp(hmCur, hmMax)) {
+          cur = hmCur; mx = hmMax;                 // HealthModel: authoritative
+        } else {
+          uint32_t rawH = u32v(b + k * 24);        // PrivateData.Health: int or float
+          uint32_t rawM = maxCfg[k];
+          float fh = f32v(b + k * 24), fm = f32v((const uint8_t*)&maxCfg[k]);
+          if (sane_hp(fh, fm)) { cur = fh; mx = fm; }
+          else if (rawH <= rawM + 64 && rawM > 0 && rawM < 1000000) {
+            cur = (float)rawH; mx = (float)rawM;   // plain integers
+          }  // else: leave hp 0 (not drawn)
+        }
+        if (mx > 0) { e.hp = cur; e.hpMax = mx; }
+        if (canonical_ref(pmP[k])) {
+          float ar = armorPm[k];
+          if (ar == ar && ar > 0.01f && ar < 100000.0f) e.hasArmor = true;
+        }
+        if (canonical_ref(commonP[k])) {
+          uint32_t role = u32v(b + k * 24 + 4);
+          if (role < 64) e.role = role;
+          if (b[k * 24 + 8]) e.dead = true;        // secondary dead confirm
+        }
+      }
+    }
+    i += n;
+  }
+}
 
 static void calibrate_basis(const Camera& raw, const std::vector<Entity>& ents,
                             int W, int H) {
@@ -1370,6 +1484,7 @@ static void read_entities(IMemory& m, uint32_t pid, const std::vector<uint64_t>&
     }
     i += n;
   }
+  enrich_entities(m, pid, out); // rev17: hp/armor/role (metadata layouts)
 }
 
 struct LootItem {
@@ -2197,6 +2312,27 @@ int main() {
           if (g_settings.boxes && h > 4)
             Rectangle(memDc, (int)(e.screen.x - w), (int)hp.y,
                       (int)(e.screen.x + w), (int)e.screen.y);
+          if (g_settings.hp && e.hpMax > 0 && h > 6) {
+            // rev17: HP bar under the box (real values from HealthModel)
+            float frac = e.hp / e.hpMax;
+            if (frac < 0) frac = 0;
+            if (frac > 1) frac = 1;
+            int bw = (int)(w * 2);
+            HBRUSH hb = CreateSolidBrush(frac > 0.5f ? RGB(60, 200, 60)
+                        : frac > 0.2f ? RGB(210, 190, 40) : RGB(200, 50, 40));
+            RECT rc{ (int)(e.screen.x - w), (int)e.screen.y + 3,
+                     (int)(e.screen.x - w) + (int)(bw * frac), (int)e.screen.y + 7 };
+            FillRect(memDc, &rc, hb);
+            DeleteObject(hb);
+            HPEN bg = CreatePen(PS_SOLID, 1, RGB(20, 20, 20));
+            HGDIOBJ op2 = SelectObject(memDc, bg);
+            HGDIOBJ ob2 = SelectObject(memDc, GetStockObject(NULL_BRUSH));
+            Rectangle(memDc, (int)(e.screen.x - w), (int)e.screen.y + 3,
+                      (int)(e.screen.x - w) + bw, (int)e.screen.y + 7);
+            SelectObject(memDc, ob2);
+            SelectObject(memDc, op2);
+            DeleteObject(bg);
+          }
           if (g_settings.tracers) {
             MoveToEx(memDc, SW / 2, SH - 1, nullptr);
             LineTo(memDc, (int)e.screen.x, (int)e.screen.y);
@@ -2221,8 +2357,9 @@ int main() {
               n = std::snprintf(buf, sizeof(buf), "%s", e.name);
             else
               n = std::snprintf(buf, sizeof(buf), "#%u", e.team);
-            if (g_settings.hp) n += std::snprintf(buf + n, sizeof(buf) - n, " HP?");
-            if (g_settings.armor) n += std::snprintf(buf + n, sizeof(buf) - n, " AR?");
+            if (g_settings.hp && e.hpMax > 0)
+              n += std::snprintf(buf + n, sizeof(buf) - n, " %d/%d", (int)e.hp, (int)e.hpMax);
+            if (g_settings.armor && e.hasArmor) n += std::snprintf(buf + n, sizeof(buf) - n, " AR");
             std::snprintf(buf + n, sizeof(buf) - n, " %.0fm", (double)e.dist);
             draw_text(memDc, (int)e.screen.x + (int)w + 4, (int)hp.y, col, "%s", buf);
           }

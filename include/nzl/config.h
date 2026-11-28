@@ -70,6 +70,28 @@ inline constexpr uint32_t kArrMax    = 2048; // original clamps to 0x800
 //   +0x10 Vec3 position (12 B, 0x140003080: lea rcx,[rax+0x10]),
 //   +0x38 u32 team/role (bulk, ctx+0x3c -> offs[11]),
 //   +0xf0 u8 dead (bulk, ctx+0x44 -> offs[13]).
+// ---- rev17: layouts verified against the game's global-metadata.dat
+// (Il2Cpp v39, tools/metadata_v39.py, tools/OFFSETS.md). Every constant
+// below is a real field offset of a named class - not a probe guess.
+inline constexpr uint32_t kOffEntData        = 0x40; // BattleCharacterModel.<Data>
+inline constexpr uint32_t kOffEntConfig      = 0x48; // <Config>
+inline constexpr uint32_t kOffEntPrivateM    = 0x10; // <PrivateModel>
+inline constexpr uint32_t kOffDataCommon     = 0x10; // BattleCharacterData.<CommonData>
+inline constexpr uint32_t kOffDataPrivate    = 0x18; // <PrivateData>
+inline constexpr uint32_t kOffDataPublic     = 0x20; // <PublicData>
+inline constexpr uint32_t kOffPrivDataHealth = 0x24; // BattleCharacterPrivateData.<Health>
+inline constexpr uint32_t kOffCommonRole     = 0x10; // BattleCharacterCommonData.<Role> (enum)
+inline constexpr uint32_t kOffCommonPos      = 0x14; // <Position> (Vector3, secondary pos)
+inline constexpr uint32_t kOffCommonIsDead   = 0xa0; // <IsDead> (secondary)
+inline constexpr uint32_t kOffPublicHasArmor = 0x30; // BattleCharacterPublicData.<HasArmor>
+inline constexpr uint32_t kOffCfgMaxHealth   = 0x28; // BattleCharacterConfig.<MaxHealth>
+inline constexpr uint32_t kOffCfgCritHealth  = 0x2c; // <CriticalHealth>
+inline constexpr uint32_t kOffPrivMHealth    = 0x1b0; // <Health> -> HealthModel (secondary src)
+inline constexpr uint32_t kOffPrivMArmor     = 0x178; // <Armor> (float durability)
+inline constexpr uint32_t kOffHealthCur      = 0x10; // HealthModel._health
+inline constexpr uint32_t kOffHealthDead     = 0x14; // HealthModel._isDead
+inline constexpr uint32_t kOffHealthMax      = 0x18; // HealthModel._maxAmount
+
 inline constexpr uint32_t kOffCharPos    = 0x10;
 inline constexpr uint32_t kOffCharTeam   = 0x38;
 inline constexpr uint32_t kOffCharDead   = 0xf0;
