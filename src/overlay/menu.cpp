@@ -50,7 +50,8 @@ const char* kTabs[5] = {"Aimbot", "Visuals", "World", "Misc", "Settings"};
 enum Ck {
   ckAim=0, ckAimVis, ckAimSwitch, ckBoxes, ckSkel, ckHP, ckArmor, ckLabels,
   ckDead, ckTracers, ckTeam, ckVisOnly, ckRadar, ckBasisQ, ckLoot, ckLootName,
-  ckLootDist, ckLootVal, ckCars, ckStream, ckFps, ckCat0=21, ckCat10=31
+  ckLootDist, ckLootVal, ckCars, ckStream, ckFps, ckCat0=21, ckCat10=31,
+  ckCursor=32
 };
 enum Sl { slAimFov=100, slAimSmooth, slMaxDist, slRadarRange, slFov, slFpsLimit };
 enum Dd { ddAimKey=200, ddAimBone, ddLootFilter };
@@ -334,7 +335,8 @@ void Menu::render(HDC hdc, Settings& s, int screen_w, int screen_h) {
     SelectObject(hdc, font());
     cy += 30;
     draw_checkbox(hdc, cx, cy, cw, s.stream_proof, "Stream Proof"); add_hit({cx, cy - 4, cx + cw, cy + 22}, 2, ckStream); cy += 28;
-    draw_checkbox(hdc, cx, cy, cw, s.show_fps, "Show FPS"); add_hit({cx, cy - 4, cx + cw, cy + 22}, 2, ckFps); cy += 36;
+    draw_checkbox(hdc, cx, cy, cw, s.show_fps, "Show FPS"); add_hit({cx, cy - 4, cx + cw, cy + 22}, 2, ckFps); cy += 28;
+    draw_checkbox(hdc, cx, cy, cw, s.free_cursor, "Free Cursor"); add_hit({cx, cy - 4, cx + cw, cy + 22}, 2, ckCursor); cy += 36;
     slider_id(slFpsLimit, (float)s.fps_limit, 30, 240, "FPS Limit", nullptr);
     text_at(hdc, cx, cy + 10, "The overlay closes -> driver unloads automatically.", kDim);
     cy += 30;
@@ -400,6 +402,7 @@ bool Menu::handle_click(int x, int y, Settings& s) {
           case ckCars: p = &s.cars; break;
           case ckStream: p = &s.stream_proof; break;
           case ckFps: p = &s.show_fps; break;
+          case ckCursor: p = &s.free_cursor; break;
           default:
             if (id >= ckCat0 && id <= ckCat0 + 10) {
               bool* cats[11] = {&s.loot_cats.weapons, &s.loot_cats.ammo, &s.loot_cats.armor,

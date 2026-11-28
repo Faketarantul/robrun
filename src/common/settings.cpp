@@ -38,6 +38,7 @@ bool parse_line(const char* line, Settings& s) {
   else if (!std::strcmp(key, "team_color")) s.team_color = b;
   else if (!std::strcmp(key, "stream_proof")) s.stream_proof = b;
   else if (!std::strcmp(key, "show_fps")) s.show_fps = b;
+  else if (!std::strcmp(key, "free_cursor")) s.free_cursor = b;
   else if (!std::strcmp(key, "aim_bone")) s.aim_bone = (int)v;
   else if (!std::strcmp(key, "aim_key")) s.aim_key = (int)v;
   else if (!std::strcmp(key, "menu_key")) s.menu_key = (int)v;
@@ -76,14 +77,14 @@ void save_settings(const std::string& path, const Settings& s) {
     "loot=%d\nloot_name=%d\nloot_distance=%d\nloot_value=%d\nloot_filter=%d\ncars=%d\nradar=%d\n"
     "tracers=%d\naim=%d\naim_visible=%d\naim_target_switch=%d\nbasis_quat=%d\n"
     "visible_only=%d\nteam_color=%d\nstream_proof=%d\nshow_fps=%d\n"
-    "aim_bone=%d\naim_key=%d\nmenu_key=%d\nfps_limit=%d\n",
+    "aim_bone=%d\naim_key=%d\nmenu_key=%d\nfps_limit=%d\nfree_cursor=%d\n",
     (int)s.show_dead, (int)s.boxes, (int)s.skeleton, (int)s.labels, (int)s.hp,
     (int)s.armor, (int)s.team_color, (int)s.loot, (int)s.loot_name,
     (int)s.loot_distance, (int)s.loot_value, s.loot_filter, (int)s.cars, (int)s.radar,
     (int)s.tracers, (int)s.aim, (int)s.aim_visible, (int)s.aim_target_switch,
     (int)s.basis_quat, (int)s.visible_only, (int)s.team_color,
     (int)s.stream_proof, (int)s.show_fps, s.aim_bone, s.aim_key, s.menu_key,
-    s.fps_limit);
+    s.fps_limit, (int)s.free_cursor);
   std::fprintf(f,
     "loot_weapons=%d\nloot_ammo=%d\nloot_armor=%d\nloot_equipment=%d\n"
     "loot_medicine=%d\nloot_grenades=%d\nloot_keys=%d\nloot_tools=%d\n"

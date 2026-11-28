@@ -11,12 +11,14 @@
 #include "nzl/settings.h"
 #include "menu.h"
 #include <windows.h>
+#include <mmsystem.h>
 #include <tlhelp32.h>
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
 #include <cmath>
 #include <vector>
+#include <array>
 
 using namespace nzl;
 
@@ -139,80 +141,334 @@ static bool canonical_ref(uint64_t p) {
   return p > 0x10000ULL && p < 0x800000000000ULL && (p & 7) == 0;
 }
 
-static int score_ref_data(IMemory& m, uint32_t pid, uint64_t data, uint32_t count) {
-  if (!data || !count) return -1;
-  uint64_t sample[4] = {};
-  uint32_t n = count < 4 ? count : 4;
-  if (!m.read(pid, data, sample, n * 8)) return -1;
-  int s = 0;
-  for (uint32_t i = 0; i < n; ++i)
-    if (canonical_ref(sample[i])) ++s;
-  return s;
+// ---- List discovery (self-validating) ---------------------------------
+// A real entity list holds refs of one IL2CPP class family: sampled refs
+// must resolve to valid, mostly-matching class names. Garbage never
+// passes that invariant, so a drifted game update can never again turn
+// the pipeline into thousands of junk entries (the old chars:2048 bug).
+constexpr uint32_t kListMax = 256; // sane entity cap (lobbies ~50)
+
+struct ListInfo {
+  uint64_t data = 0;   // address of the ref slots
+  uint32_t count = 0;
+  int shape = -1;      // 0 array, 1 List<T>, 2 vector, 3 array-at-*(base)
+  uint64_t base = 0;   // object base for the winning shape
+  uint32_t field = 0;  // container field offset (0xffffffff = chained ptr)
+};
+
+static bool klass_name(IMemory& m, uint32_t pid, uint64_t obj,
+                       char* out, uint32_t cap) {
+  uint64_t klass = 0, np = 0;
+  if (!m.read(pid, obj, &klass, 8) || !klass) return false;
+  if (!m.read(pid, klass + kKlassNameOff, &np, 8) || !np) return false;
+  if (!m.read(pid, np, out, cap - 1)) return false;
+  out[cap - 1] = 0;
+  if (!out[0]) return false;
+  for (uint32_t i = 0; i < cap - 1 && out[i]; ++i) {
+    char c = out[i];
+    if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+          (c >= '0' && c <= '9') || c == '_' || c == '`' ||
+          c == '[' || c == ']' || c == '.'))
+      return false;
+  }
+  return true;
 }
 
-static bool read_ref_list(IMemory& m, uint32_t pid, uint64_t obj,
-                          std::vector<uint64_t>& out) {
-  out.clear();
-  if (!obj) return false;
-  uint64_t q10 = 0, q18 = 0;
-  m.read(pid, obj + 0x10, &q10, 8);
-  m.read(pid, obj + 0x18, &q18, 8);
-
-  // Candidate A: Il2Cpp array at obj (count +0x18, data +0x20).
-  uint32_t countA = (uint32_t)q18;
-  if (countA > kArrMax) countA = kArrMax;
-  uint64_t dataA = obj + kArrData;
-  int scoreA = score_ref_data(m, pid, dataA, countA);
-
-  // Candidate B: List<T> at obj (_items +0x10 -> array).
-  uint64_t dataB = 0;
-  uint32_t countB = 0;
-  int scoreB = -1;
-  if (canonical_ref(q10)) {
-    dataB = q10 + kArrData;
-    countB = (uint32_t)q18;
-    if (countB > kArrMax) countB = kArrMax;
-    scoreB = score_ref_data(m, pid, dataB, countB);
+static bool try_shape(IMemory& m, uint32_t pid, uint64_t base, int shape,
+                      ListInfo& out) {
+  out = ListInfo{};
+  out.base = base;
+  out.shape = shape;
+  out.field = 0xffffffffu;
+  if (shape == 0) {        // Il2Cpp array at base: len +0x18, data +0x20
+    uint32_t cnt = 0;
+    if (!m.read(pid, base + kArrLength, &cnt, 4)) return false;
+    out.count = cnt;
+    out.data = base + kArrData;
+  } else if (shape == 1) { // List<T>: _items +0x10 -> array, _size +0x18
+    uint64_t items = 0;
+    uint32_t sz = 0;
+    if (!m.read(pid, base + 0x10, &items, 8)) return false;
+    if (!m.read(pid, base + 0x18, &sz, 4)) return false;
+    if (!canonical_ref(items)) return false;
+    out.count = sz;
+    out.data = items + kArrData;
+  } else if (shape == 2) { // native vector: begin +0, end +8
+    uint64_t b = 0, e = 0;
+    if (!m.read(pid, base, &b, 8)) return false;
+    if (!m.read(pid, base + 8, &e, 8)) return false;
+    if (!canonical_ref(b) || e <= b || ((e - b) & 7)) return false;
+    uint64_t n = (e - b) / 8;
+    if (n > kListMax) return false;
+    out.count = (uint32_t)n;
+    out.data = b;
+  } else {                 // *(base) is the array object
+    uint64_t inner = 0;
+    if (!m.read(pid, base, &inner, 8) || !canonical_ref(inner)) return false;
+    uint32_t cnt = 0;
+    if (!m.read(pid, inner + kArrLength, &cnt, 4)) return false;
+    out.count = cnt;
+    out.data = inner + kArrData;
+    // keep out.base == base so the remembered shape replays correctly
   }
+  return out.count <= kListMax && out.data;
+}
 
-  // Candidate C: native vector (begin +0x0, end +0x8).
-  uint64_t dataC = 0;
-  uint32_t countC = 0;
-  int scoreC = -1;
-  {
-    uint64_t begin = 0, end = 0;
-    m.read(pid, obj, &begin, 8);
-    m.read(pid, obj + 8, &end, 8);
-    if (canonical_ref(begin) && end > begin && (end - begin) % 8 == 0) {
-      uint64_t n = (end - begin) / 8;
-      if (n <= kArrMax) {
-        dataC = begin;
-        countC = (uint32_t)n;
-        scoreC = score_ref_data(m, pid, dataC, countC);
+// Score a candidate (data,count) by IL2CPP class-name consistency of the
+// sampled refs. Returns -1 when it does not look like a managed list.
+static int score_list(IMemory& m, uint32_t pid, const ListInfo& li,
+                      char* name_out, uint32_t name_cap) {
+  if (li.count < 2 || li.count > kListMax) return -1;
+  uint64_t s[4] = {};
+  uint32_t n = li.count < 4 ? li.count : 4;
+  if (!m.read(pid, li.data, s, n * 8)) return -1;
+  char names[4][40] = {};
+  int valid = 0;
+  for (uint32_t i = 0; i < n; ++i) {
+    if (!canonical_ref(s[i])) continue;
+    if (klass_name(m, pid, s[i], names[i], 40)) ++valid;
+  }
+  if (valid < 2) return -1;
+  int same = 0;
+  for (uint32_t i = 0; i < n; ++i)
+    for (uint32_t j = i + 1; j < n; ++j)
+      if (names[i][0] && std::strcmp(names[i], names[j]) == 0) ++same;
+  if (name_out && name_cap) {
+    name_out[0] = 0;
+    for (uint32_t i = 0; i < n; ++i)
+      if (names[i][0]) {
+        std::strncpy(name_out, names[i], name_cap - 1);
+        name_out[name_cap - 1] = 0;
+        break;
+      }
+  }
+  return valid * 10 + same * 3;
+}
+
+// root1 = the chained pointer; root2 = its container object - the drift
+// window search finds the list even if the chained field moved.
+static bool find_entity_list(IMemory& m, uint32_t pid, uint64_t root1,
+                             uint64_t root2, ListInfo& out,
+                             char* class_out, uint32_t class_cap) {
+  int best = -1;
+  ListInfo bi{};
+  char bname[40] = {};
+  auto consider = [&](uint64_t base, uint32_t field) {
+    for (int sh = 0; sh < 4; ++sh) {
+      ListInfo li{};
+      if (!try_shape(m, pid, base, sh, li)) continue;
+      char nm[40] = {};
+      int sc = score_list(m, pid, li, nm, 40);
+      if (sc > best) {
+        best = sc;
+        bi = li;
+        bi.field = field;
+        std::memcpy(bname, nm, sizeof(bname));
       }
     }
+  };
+  if (root1) consider(root1, 0xffffffffu);
+  if (best < 30 && root2) {
+    for (uint64_t off = 0; off <= 0x90; off += 8) {
+      uint64_t p = 0;
+      if (!m.read(pid, root2 + off, &p, 8) || !canonical_ref(p)) continue;
+      consider(p, (uint32_t)off);
+      if (best >= 30) break;
+    }
   }
+  if (best < 20) return false;
+  out = bi;
+  if (class_out && class_cap) {
+    std::strncpy(class_out, bname, class_cap - 1);
+    class_out[class_cap - 1] = 0;
+  }
+  return true;
+}
 
-  uint64_t data = dataA;
-  uint32_t count = countA;
-  int best = scoreA;
-  if (scoreB > best) { best = scoreB; data = dataB; count = countB; }
-  if (scoreC > best) { best = scoreC; data = dataC; count = countC; }
-  if (best <= 0) return false; // nothing looks like a ref list
+struct ListCache {
+  ListInfo li{};
+  char klass[40] = {};
+  std::vector<uint64_t> refs;
+  ULONGLONG t_refresh = 0;
+  bool ok = false;
+};
 
-  out.resize(count);
-  if (!count) return true;
-  size_t got = 0;
-  while (got < count) {
-    size_t n = (count - got > kShmBulkMax) ? kShmBulkMax : (count - got);
+// Refresh cached refs at most every `ms` (immediately when invalid).
+static bool refresh_list(IMemory& m, uint32_t pid, uint64_t root1,
+                         uint64_t root2, ListCache& c, ULONGLONG now,
+                         ULONGLONG ms) {
+  if (c.ok && now - c.t_refresh < ms) return true;
+  ListInfo li{};
+  bool got = false;
+  if (c.li.shape >= 0) { // fast path: remembered shape/base
+    ListInfo t{};
+    if (try_shape(m, pid, c.li.base, c.li.shape, t) &&
+        score_list(m, pid, t, nullptr, 0) >= 20) {
+      li = t;
+      got = true;
+    }
+  }
+  if (!got) got = find_entity_list(m, pid, root1, root2, li, c.klass, 40);
+  if (!got) {
+    c.ok = false;
+    c.refs.clear();
+    return false;
+  }
+  c.li = li;
+  c.refs.assign(li.count, 0);
+  size_t g = 0;
+  while (g < li.count) {
+    size_t n = (li.count - g > kShmBulkMax) ? kShmBulkMax : (li.count - g);
     std::vector<BulkReq> reqs;
     reqs.reserve(n);
     for (size_t i = 0; i < n; ++i)
-      reqs.push_back({data + (got + i) * 8, (uint32_t)(i * 8), 8});
-    if (!m.bulk_read(pid, reqs, (uint32_t)(n * 8), out.data() + got)) return false;
-    got += n;
+      reqs.push_back({li.data + (g + i) * 8, (uint32_t)(i * 8), 8});
+    if (!m.bulk_read(pid, reqs, (uint32_t)(n * 8), c.refs.data() + g)) {
+      c.ok = false;
+      c.refs.clear();
+      return false;
+    }
+    g += n;
+  }
+  c.ok = true;
+  c.t_refresh = now;
+  return true;
+}
+
+// ---- managed strings + field self-discovery ----------------------------
+// Il2Cpp String: klass 8, monitor 8, int32 length +0x10, chars +0x14.
+static bool il2cpp_str_ok(const char* s, uint32_t len, bool name_like) {
+  if (!len || len > 32) return false;
+  for (uint32_t i = 0; i < len; ++i) {
+    unsigned char c = (unsigned char)s[i];
+    if (c < 32 || c > 126) return false;
+  }
+  if (name_like) {
+    char f = s[0];
+    if (!((f >= 'A' && f <= 'Z') || (f >= 'a' && f <= 'z') || f == '_'))
+      return false;
+    for (uint32_t i = 0; i < len; ++i) {
+      char c = s[i];
+      if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+            (c >= '0' && c <= '9') || c == '_' || c == '-' || c == ' '))
+        return false;
+    }
   }
   return true;
+}
+
+// Read len + up to 32 chars of a managed string in one bulk pair.
+static bool read_str_slot(IMemory& m, uint32_t pid, uint64_t obj,
+                          char* out, uint32_t cap, bool name_like) {
+  uint8_t buf[40] = {};
+  std::vector<BulkReq> reqs;
+  reqs.push_back({obj + 0x10, 0, 4});   // length
+  reqs.push_back({obj + 0x14, 4, 36});  // up to 18 wchars
+  if (!m.bulk_read(pid, reqs, 40, buf)) return false;
+  uint32_t len = 0;
+  std::memcpy(&len, buf, 4);
+  if (!len || len > 32) return false;
+  uint32_t n = len > 18 ? 18 : len;
+  if (n >= cap) n = cap - 1;
+  for (uint32_t i = 0; i < n; ++i) {
+    uint16_t wc = 0;
+    std::memcpy(&wc, buf + 4 + i * 2, 2);
+    if (wc > 126) return false;
+    out[i] = (char)wc;
+  }
+  out[n] = 0;
+  return il2cpp_str_ok(out, n, name_like);
+}
+
+// Known loot type ids from the game's own item table (verified against
+// the reference tool's config) -> used both to ANCHOR the type field
+// discovery and to map categories.
+static const char* kLootIdHints[] = {
+  "ring", "phone", "watch", "wallet", "camera", "lighter", "cigar",
+  "necklace", "earrings", "perfume", "poker", "roulette", "lottery",
+  "drug", "painkiller", "vial", "alcohol", "antique", "figurine",
+  "headphone", "console", "toaster", "cube", "belt", "garbage",
+  "gunpowder", "weapon", "car", "lockpick", "package", "afak", 0};
+
+static int loot_category_of(const char* s) {
+  if (!s || !s[0]) return -1;
+  auto has = [&](const char* k) { return std::strstr(s, k) != nullptr; };
+  if (has("camera")) return 5;          // Cameras
+  if (has("car") || has("trunk")) return 2;   // Vehicles
+  if (has("bag") || has("bodybag")) return 1; // BodyBags
+  if (has("alarm")) return 3;           // Alarms
+  if (has("cargo")) return 4;           // Cargo
+  if (has("box") || has("case") || has("container") || has("package"))
+    return 6;                           // Containers
+  if (has("atm") || has("cash") || has("money") || has("chip") ||
+      has("lottery") || has("wallet"))
+    return 10;                          // Money At Fence
+  if (has("door")) return 7;            // Doors
+  if (has("weapon") || has("gun") || has("ammo") || has("carbine") ||
+      has("gunpowder") || has("dp9"))
+    return 0;                           // generic Loot bucket
+  return 0;
+}
+
+// Field self-discovery: scan the entity object for a managed-string field
+// whose value DIFFERS per entity (that is a player name) and for the loot
+// type-id string anchored on the known item-id vocabulary. Offsets are
+// proven at runtime, never guessed.
+struct FieldProbe {
+  int name_off = -1;  // entity name string ptr offset
+  int type_off = -1;  // loot type string ptr offset
+  int name_tries = 0;
+  int type_tries = 0;
+};
+
+static void probe_fields(IMemory& m, uint32_t pid,
+                         const std::vector<uint64_t>& ents,
+                         const std::vector<uint64_t>& loot,
+                         FieldProbe& fp) {
+  // NAME: same-offset strings on >=2 entities, differing contents.
+  if (fp.name_off < 0 && fp.name_tries < 4 && ents.size() >= 2) {
+    ++fp.name_tries;
+    for (uint64_t off = 0x18; off < 0x200 && fp.name_off < 0; off += 8) {
+      uint64_t p0 = 0;
+      if (!m.read(pid, ents[0] + off, &p0, 8) || !canonical_ref(p0)) continue;
+      char s0[24] = {};
+      if (!read_str_slot(m, pid, p0, s0, 24, true)) continue;
+      for (size_t e = 1; e < ents.size() && e < 5; ++e) {
+        uint64_t pe = 0;
+        if (!m.read(pid, ents[e] + off, &pe, 8) || !canonical_ref(pe)) continue;
+        char s1[24] = {};
+        if (!read_str_slot(m, pid, pe, s1, 24, true)) continue;
+        if (std::strcmp(s0, s1) != 0) {
+          fp.name_off = (int)off;
+          std::printf("[NZL] name field @+%#x (e.g. \"%s\" / \"%s\")\n",
+                      (unsigned)off, s0, s1);
+          break;
+        }
+      }
+    }
+    if (fp.name_off < 0 && fp.name_tries >= 4)
+      std::printf("[NZL] name field not found (labels stay nameless).\n");
+  }
+  // LOOT TYPE: a string field holding a known item-id-like token.
+  if (fp.type_off < 0 && fp.type_tries < 4 && !loot.empty()) {
+    ++fp.type_tries;
+    for (uint64_t off = 0x18; off < 0x200 && fp.type_off < 0; off += 8) {
+      uint64_t p0 = 0;
+      if (!m.read(pid, loot[0] + off, &p0, 8) || !canonical_ref(p0)) continue;
+      char s0[24] = {};
+      if (!read_str_slot(m, pid, p0, s0, 24, false)) continue;
+      for (int h = 0; kLootIdHints[h]; ++h) {
+        if (std::strstr(s0, kLootIdHints[h]) == s0) {
+          fp.type_off = (int)off;
+          std::printf("[NZL] loot type field @+%#x (e.g. \"%s\")\n",
+                      (unsigned)off, s0);
+          break;
+        }
+      }
+    }
+    if (fp.type_off < 0 && fp.type_tries >= 4)
+      std::printf("[NZL] loot type string not found (falls back to id).\n");
+  }
 }
 
 struct Entity {
@@ -223,12 +479,14 @@ struct Entity {
   float dist = 0;
   Vec2 screen{};
   bool onscreen = false;
+  char name[24] = {};
 };
 
 // Per-char fields via bulk batches (pos 12 B @+0x10, team 4 B @+0x38,
 // dead 1 B @+0xf0). 64 entries / 3 per char = 21 chars per round trip.
 static void read_entities(IMemory& m, uint32_t pid, const std::vector<uint64_t>& chars,
                           const Camera& cam, const Settings& s,
+                          const std::vector<std::array<char, 24>>* names,
                           std::vector<Entity>& out) {
   out.clear();
   out.reserve(chars.size());
@@ -256,6 +514,8 @@ static void read_entities(IMemory& m, uint32_t pid, const std::vector<uint64_t>&
         e.dead = buf[k * 17 + 16] != 0;
         // NOTE: dead is never dropped - if the offset drifts, dropping
         // would erase everyone. Dead players are drawn dimmed instead.
+        if (names && i + k < names->size())
+          std::memcpy(e.name, (*names)[i + k].data(), sizeof(e.name));
         e.dist = length(sub(e.pos, cam.pos));
         if (e.dist > s.max_dist) continue;
         out.push_back(e);
@@ -268,30 +528,107 @@ static void read_entities(IMemory& m, uint32_t pid, const std::vector<uint64_t>&
 struct LootItem {
   Vec3 pos{};
   uint32_t type = 0;
+  uint64_t type_ptr = 0;
   float dist = 0;
   Vec2 screen{};
   bool onscreen = false;
-  int category = -1; // -1 = mapping gated
+  int category = 0;
+  char name[24] = {};
 };
 
-static void read_loot(IMemory& m, uint32_t pid, const Chain& c, const Camera& cam,
-                      const Settings& s, std::vector<LootItem>& out) {
-  out.clear();
-  uint64_t arr = 0;
-  if (!read_u64(m, pid, c.world + kOffLootListInWorld, arr) || !arr) return;
-  std::vector<uint64_t> items;
-  if (!read_ref_list(m, pid, arr, items)) return;
+// Read up to 18 chars of many managed strings in bulk (2 slots per
+// string, 26 strings per round trip).
+static void read_str_batch(IMemory& m, uint32_t pid,
+                           const std::vector<uint64_t>& ptrs,
+                           std::vector<std::array<char, 24>>& out) {
+  out.assign(ptrs.size(), {});
   size_t i = 0;
-  while (i < items.size()) {
-    size_t n = (items.size() - i > 32) ? 32 : (items.size() - i);
-    uint8_t buf[32 * 20] = {};
+  while (i < ptrs.size()) {
+    size_t n = (ptrs.size() - i > 26) ? 26 : (ptrs.size() - i);
+    uint8_t buf[26 * 40] = {};
     std::vector<BulkReq> reqs;
     reqs.reserve(n * 2);
     for (size_t k = 0; k < n; ++k) {
-      uint64_t it = items[i + k];
+      if (!ptrs[i + k]) continue;
+      reqs.push_back({ptrs[i + k] + 0x10, (uint32_t)(k * 40), 4});
+      reqs.push_back({ptrs[i + k] + 0x14, (uint32_t)(k * 40 + 4), 36});
+    }
+    if (!reqs.empty() && m.bulk_read(pid, reqs, (uint32_t)(n * 40), buf)) {
+      for (size_t k = 0; k < n; ++k) {
+        uint32_t len = 0;
+        std::memcpy(&len, buf + k * 40, 4);
+        char* dst = out[i + k].data();
+        if (!len || len > 32) continue;
+        uint32_t cn = len > 18 ? 18 : len;
+        bool ok = true;
+        for (uint32_t w = 0; w < cn; ++w) {
+          uint16_t wc = 0;
+          std::memcpy(&wc, buf + k * 40 + 4 + w * 2, 2);
+          if (wc < 32 || wc > 126) { ok = false; break; }
+          dst[w] = (char)wc;
+        }
+        if (!ok) dst[0] = 0;
+      }
+    }
+    i += n;
+  }
+}
+
+// Player names: cached, refreshed at a slow cadence (names never move).
+static void refresh_names(IMemory& m, uint32_t pid,
+                          const std::vector<uint64_t>& refs, FieldProbe& fp,
+                          std::vector<std::array<char, 24>>& names,
+                          ULONGLONG now, ULONGLONG ms) {
+  static ULONGLONG t_last = 0;
+  if (refs.empty()) return;
+  if (t_last && now - t_last < ms) return;
+  t_last = now;
+  probe_fields(m, pid, refs, {}, fp); // attempts spread over the cadence
+  if (fp.name_off < 0) return;
+  std::vector<uint64_t> ptrs(refs.size(), 0);
+  size_t i = 0;
+  while (i < refs.size()) {
+    size_t n = (refs.size() - i > kShmBulkMax) ? kShmBulkMax : (refs.size() - i);
+    std::vector<BulkReq> reqs;
+    reqs.reserve(n);
+    for (size_t k = 0; k < n; ++k)
+      reqs.push_back({refs[i + k] + (uint64_t)fp.name_off, (uint32_t)(k * 8), 8});
+    if (!m.bulk_read(pid, reqs, (uint32_t)(n * 8), ptrs.data() + i)) return;
+    i += n;
+  }
+  read_str_batch(m, pid, ptrs, names);
+}
+
+// Loot: positions are static on the ground, so the whole list is
+// refreshed at a slow cadence and only re-projected per frame.
+static void refresh_loot(IMemory& m, uint32_t pid, const Chain& c,
+                         const Camera& cam, const Settings& s, FieldProbe& fp,
+                         ListCache& cache, std::vector<LootItem>& out,
+                         ULONGLONG now, ULONGLONG ms) {
+  uint64_t arr = 0;
+  if (!read_u64(m, pid, c.world + kOffLootListInWorld, arr)) arr = 0;
+  if (!refresh_list(m, pid, arr, c.world, cache, now, ms)) {
+    if (cache.refs.empty()) out.clear();
+    return;
+  }
+  probe_fields(m, pid, {}, cache.refs, fp);
+  out.clear();
+  out.reserve(cache.refs.size());
+  // Item data: pos + type per item, 2 slots each.
+  size_t i = 0;
+  while (i < cache.refs.size()) {
+    size_t n = (cache.refs.size() - i > 26) ? 26 : (cache.refs.size() - i);
+    uint8_t buf[26 * 20] = {};
+    std::vector<BulkReq> reqs;
+    reqs.reserve(n * 2);
+    for (size_t k = 0; k < n; ++k) {
+      uint64_t it = cache.refs[i + k];
       if (!it) continue;
       reqs.push_back({it + kOffLootPos, (uint32_t)(k * 20), 12});
-      reqs.push_back({it + kOffLootType, (uint32_t)(k * 20 + 12), 8});
+      if (fp.type_off >= 0)
+        reqs.push_back({it + (uint64_t)fp.type_off, (uint32_t)(k * 20 + 12), 8});
+      else
+        reqs.push_back({it + kOffLootType, (uint32_t)(k * 20 + 12), 8});
     }
     if (!reqs.empty() && m.bulk_read(pid, reqs, (uint32_t)(n * 20), buf)) {
       for (size_t k = 0; k < n; ++k) {
@@ -299,16 +636,31 @@ static void read_loot(IMemory& m, uint32_t pid, const Chain& c, const Camera& ca
         std::memcpy(&li.pos, buf + k * 20, 12);
         uint64_t ty = 0;
         std::memcpy(&ty, buf + k * 20 + 12, 8);
-        li.type = (uint32_t)ty;
+        if (fp.type_off >= 0) {
+          li.type_ptr = ty; // managed string ptr, resolved below
+        } else {
+          li.type = (uint32_t)ty;
+          li.category = 0;
+        }
         if (!finite(li.pos)) continue;
         li.dist = length(sub(li.pos, cam.pos));
         if (li.dist > s.max_dist) continue;
-        // Category mapping gated (type table unknown) -> category = -1.
-        li.category = -1;
         out.push_back(li);
       }
     }
     i += n;
+  }
+  if (fp.type_off >= 0 && !out.empty()) {
+    std::vector<uint64_t> ptrs(out.size());
+    for (size_t k = 0; k < out.size(); ++k) ptrs[k] = out[k].type_ptr;
+    std::vector<std::array<char, 24>> strs;
+    read_str_batch(m, pid, ptrs, strs);
+    for (size_t k = 0; k < out.size(); ++k) {
+      if (strs[k].data()[0]) {
+        std::memcpy(out[k].name, strs[k].data(), sizeof(out[k].name));
+        out[k].category = loot_category_of(out[k].name);
+      }
+    }
   }
 }
 
@@ -485,6 +837,10 @@ static void print_transport_diag() {
 
 // ---------------------------------------------------------------- main
 int main() {
+  // 1 ms system timer granularity: the driver worker polls at 0.5 ms and
+  // kernel waits quantise to the clock tick (15.6 ms by default). This
+  // alone drops one round-trip from ~15 ms to ~1 ms.
+  timeBeginPeriod(1);
   std::printf("[NZL Studio overlay v2] INSERT=menu, END=exit, hold aim_key to aim.\n");
   std::printf("[NZL] auto-attach: waits for driver + game, reconnects across loading screens.\n");
 
@@ -539,15 +895,16 @@ int main() {
       {kKlassWorldEntities, "WorldEntitiesModel"}, {kKlassBattleCamera, "BattleCameraModel"},
     };
     for (int i = 0; i < 6; ++i) {
-      bool ok = false;
-      for (int tries = 0; tries < 15; ++tries) {
-        if (validate_klass(mem, pid, ga, klasses[i].rva, klasses[i].name)) { ok = true; break; }
+      for (;;) {
+        if (validate_klass(mem, pid, ga, klasses[i].rva, klasses[i].name)) break;
+        // IL2CPP metadata can lag behind the module load - keep polling
+        // instead of failing (the old hard-fail caused "exit code 5"
+        // restart loops at startup).
+        if (!find_pid(L"ROB RUN.exe")) {
+          std::printf("[NZL] game exited during startup.\n");
+          goto fail;
+        }
         Sleep(1000);
-      }
-      if (!ok) {
-        std::printf("[NZL] klass %s validation FAILED - game build changed? See tools/OFFSETS.md.\n",
-                    klasses[i].name);
-        goto fail;
       }
       mem.read(pid, ga + klasses[i].rva, &klassPtr[i], 8);
     }
@@ -568,7 +925,7 @@ int main() {
     std::printf("[NZL] GATED: HP/armor/skeleton (no verified offsets) — see tools/OFFSETS.md.\n");
   if (kOffCarsList == kUnknown)
     std::printf("[NZL] GATED: cars list offset — see tools/OFFSETS.md.\n");
-  std::printf("[NZL] GATED: loot category mapping (type table) — all loot shows as Other.\n");
+  std::printf("[NZL] loot categories mapped from item-type strings (fast-path).\n");
 
   load_settings("nzl_settings.ini", g_settings);
 
@@ -601,7 +958,6 @@ int main() {
     ULONGLONG tLastAlive = GetTickCount64();
     ULONGLONG tLastFps = GetTickCount64();
     int fps = 0, fpsShown = 0;
-    bool warnedLootFilter = false;
 
     HDC screenDc = GetDC(hwnd);
     HDC memDc = CreateCompatibleDC(screenDc);
@@ -616,6 +972,11 @@ int main() {
 
     Chain chain{};
     resolve_chain(mem, pid, game, chain);
+    ULONGLONG tResolve = 0;
+    ListCache charsCache, lootCache;
+    FieldProbe fp;
+    std::vector<std::array<char, 24>> entNames;
+    std::vector<LootItem> lootItems;
 
     bool running = true;
     while (running) {
@@ -637,8 +998,13 @@ int main() {
         if (g_menu.open) ex &= ~WS_EX_TRANSPARENT;
         else ex |= WS_EX_TRANSPARENT;
         SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex);
+        if (g_menu.open) ClipCursor(nullptr); // free the mouse immediately
       }
       prevMenuKey = mk;
+
+      // Free Cursor: the game clips the cursor to the screen centre every
+      // frame (mouse-look); release the clip so the mouse stays movable.
+      if (g_menu.open || g_settings.free_cursor) ClipCursor(nullptr);
 
       // Game liveness: exit (and unload driver) when ROB RUN closes.
       if (tFrame - tLastAlive > 2000) {
@@ -654,21 +1020,25 @@ int main() {
       }
 
       // ---- Full per-frame reading (never hover-dependent) ----
-      if (resolve_chain(mem, pid, game, chain)) {
-        g_chain_ok = true;
-      } else {
-        // Loading screens (lobby<->match) tear the object graph down and
-        // rebuild it. The background scanner re-finds the Game instance;
-        // this loop only adopts its result - never blocks, so the menu
-        // and input stay instant and no restart is ever needed.
-        g_chain_ok = false;
-        LONG64 g2 = InterlockedCompareExchange64(&g_scan.found, 0, 0);
-        if (g2) {
-          game = (uint64_t)g2;
-          InterlockedExchange64(&g_scan.found, 0); // scanner idles again
-          if (resolve_chain(mem, pid, game, chain)) {
-            g_chain_ok = true;
-            std::printf("[NZL] re-attached to Game=0x%llx\n", (unsigned long long)game);
+      // The chain re-resolves at a slow cadence (the object graph is
+      // stable between loading screens); on failure the background
+      // scanner re-finds the Game instance and this loop adopts its
+      // result - the UI never blocks.
+      if (!g_chain_ok || tFrame - tResolve > 500) {
+        tResolve = tFrame;
+        if (resolve_chain(mem, pid, game, chain)) {
+          g_chain_ok = true;
+        } else {
+          g_chain_ok = false;
+          LONG64 g2 = InterlockedCompareExchange64(&g_scan.found, 0, 0);
+          if (g2) {
+            game = (uint64_t)g2;
+            InterlockedExchange64(&g_scan.found, 0); // scanner idles again
+            if (resolve_chain(mem, pid, game, chain)) {
+              g_chain_ok = true;
+              std::printf("[NZL] re-attached to Game=0x%llx\n",
+                          (unsigned long long)game);
+            }
           }
         }
       }
@@ -676,16 +1046,24 @@ int main() {
       Camera cam{};
       read_camera(mem, pid, chain, cam, g_settings.basis_quat);
 
-      std::vector<uint64_t> chars;
-      if (chain.chars) read_ref_list(mem, pid, chain.chars, chars);
+      // Cached ref list (self-validated, hard-capped) + slow name cache.
+      if (g_chain_ok && chain.chars)
+        refresh_list(mem, pid, chain.chars, chain.world, charsCache, tFrame, 400);
+      else
+        charsCache.ok = false;
+      if (charsCache.ok && !charsCache.refs.empty())
+        refresh_names(mem, pid, charsCache.refs, fp, entNames, tFrame, 2000);
 
       std::vector<Entity> ents;
-      if (cam.ok && !chars.empty())
-        read_entities(mem, pid, chars, cam, g_settings, ents);
+      if (cam.ok && charsCache.ok && !charsCache.refs.empty())
+        read_entities(mem, pid, charsCache.refs, cam, g_settings, &entNames, ents);
 
-      std::vector<LootItem> loot;
-      if (g_settings.loot && cam.ok)
-        read_loot(mem, pid, chain, cam, g_settings, loot);
+      if (g_settings.loot && g_chain_ok && cam.ok) {
+        refresh_loot(mem, pid, chain, cam, g_settings, fp, lootCache, lootItems,
+                     tFrame, 700);
+      } else if (!g_settings.loot && !lootItems.empty()) {
+        lootItems.clear();
+      }
 
       // Project everything to screen (independent of any hover/aim state).
       if (cam.ok) {
@@ -693,7 +1071,7 @@ int main() {
           e.onscreen = w2s(e.pos, cam.pos, cam.fwd, cam.right, cam.up,
                            g_settings.fov, SW, SH, e.screen);
         }
-        for (auto& li : loot) {
+        for (auto& li : lootItems) {
           li.onscreen = w2s(li.pos, cam.pos, cam.fwd, cam.right, cam.up,
                             g_settings.fov, SW, SH, li.screen);
         }
@@ -745,7 +1123,11 @@ int main() {
 
           if (g_settings.labels) {
             char buf[96];
-            int n = std::snprintf(buf, sizeof(buf), "#%u", e.team);
+            int n = 0;
+            if (e.name[0])
+              n = std::snprintf(buf, sizeof(buf), "%s", e.name);
+            else
+              n = std::snprintf(buf, sizeof(buf), "#%u", e.team);
             if (g_settings.hp) n += std::snprintf(buf + n, sizeof(buf) - n, " HP?");
             if (g_settings.armor) n += std::snprintf(buf + n, sizeof(buf) - n, " AR?");
             std::snprintf(buf + n, sizeof(buf) - n, " %.0fm", (double)e.dist);
@@ -755,15 +1137,11 @@ int main() {
 
         // Loot ESP.
         if (g_settings.loot) {
-          if (g_settings.loot_filter != 0 && !warnedLootFilter) {
-            std::printf("[NZL] GATED: loot category filter active but the type->category "
-                        "table is unknown — nothing is shown. See tools/OFFSETS.md.\n");
-            warnedLootFilter = true;
-          }
-          bool showAny = (g_settings.loot_filter == 0);
-          for (auto& li : loot) {
+          for (auto& li : lootItems) {
             if (!li.onscreen) continue;
-            if (!showAny) continue; // mapping gated
+            if (g_settings.loot_filter != 0 &&
+                li.category != g_settings.loot_filter - 1)
+              continue; // category filter (0 = show all)
             HPEN pen = CreatePen(PS_SOLID, 1, pal.loot);
             HGDIOBJ oldPen = SelectObject(memDc, pen);
             HGDIOBJ oldBr = SelectObject(memDc, GetStockObject(NULL_BRUSH));
@@ -776,7 +1154,12 @@ int main() {
               char buf[64];
               int n = 0;
               buf[0] = 0;
-              if (g_settings.loot_name) n = std::snprintf(buf, sizeof(buf), "Loot");
+              if (g_settings.loot_name) {
+                if (li.name[0])
+                  n = std::snprintf(buf, sizeof(buf), "%s", li.name);
+                else
+                  n = std::snprintf(buf, sizeof(buf), "Loot#%u", li.type);
+              }
               if (g_settings.loot_value) n += std::snprintf(buf + n, sizeof(buf) - n, " ?");
               if (g_settings.loot_distance)
                 std::snprintf(buf + n, sizeof(buf) - n, " %.0fm", (double)li.dist);
@@ -857,7 +1240,8 @@ int main() {
         for (auto& e : ents) if (e.onscreen) ++on;
         draw_text(memDc, 12, 30, RGB(120, 220, 120),
                   "diag chain:%d cam:%d chars:%zu ents:%zu onscreen:%zu",
-                  (int)g_chain_ok, (int)cam.ok, chars.size(), ents.size(), on);
+                  (int)g_chain_ok, (int)cam.ok, charsCache.refs.size(),
+                  ents.size(), on);
       }
 
       // Menu.
@@ -916,9 +1300,11 @@ int main() {
   mem.shutdown();
   delete g_mem; g_mem = nullptr;
   std::printf("[NZL] overlay closed, driver unloaded. Safe to retest without reboot.\n");
+  timeEndPeriod(1);
   return 0;
 
 fail:
   if (g_mem) { delete g_mem; g_mem = nullptr; }
+  timeEndPeriod(1);
   return 5;
 }

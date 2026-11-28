@@ -51,6 +51,7 @@ struct Settings {
   bool stream_proof = false;
   bool show_fps = false;
   int fps_limit = 144;
+  bool free_cursor = true; // release the game's mouse clip every frame
 };
 
 void load_settings(const std::string& path, Settings& s);
