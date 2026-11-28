@@ -96,6 +96,10 @@ class DriverMemory : public IMemory {
   }
 
   bool read(uint32_t pid, uint64_t addr, void* dst, uint32_t size) override {
+    // rev13: MUST hold the lock - an unlocked read racing the render
+    // thread's bulk_read corrupted the shared command header in both
+    // directions (garbage/zeros + handshake timeout storms).
+    AutoLock lock(cs_);
     if (!call(Cmd::Read, pid, addr, size, 0, 0)) return false;
     std::memcpy(dst, (const void*)(view_ + kOffData), size);
     return true;
@@ -170,7 +174,7 @@ class DriverMemory : public IMemory {
     InterlockedIncrement((volatile LONG*)view_);
     uint32_t seq = *(volatile uint32_t*)view_;
     ULONGLONG t0 = GetTickCount64();
-    while (*(volatile uint32_t*)(view_ + 4) != seq) {
+    while (*(volatile uint32_t*)(view_ + 4) < seq) {
       if (GetTickCount64() - t0 > kCmdTimeoutMs) break;
       _mm_pause();
     }
@@ -194,7 +198,9 @@ class DriverMemory : public IMemory {
     InterlockedIncrement((volatile LONG*)view_); // client_seq++
     uint32_t seq = *(volatile uint32_t*)view_;
     ULONGLONG t0 = GetTickCount64();
-    while (*(volatile uint32_t*)(view_ + 4) != seq) {
+    // rev13: ack >= seq, not == - a missed/extra seq bump must not spin
+    // until the full timeout.
+    while (*(volatile uint32_t*)(view_ + 4) < seq) {
       if (GetTickCount64() - t0 > kCmdTimeoutMs) return false;
       _mm_pause();
     }

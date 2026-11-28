@@ -559,10 +559,11 @@ static Vec3 g_camPos;
 static volatile LONG g_camOk = 0;
 
 struct FieldProbe {
-  int name_off = -1;  // entity name string ptr offset
-  int type_off = -1;  // loot type string ptr offset
-  int pos_off = -1;   // entity position Vector3 offset (dynamic, validated)
-  int pos_deref = -1; // -1 = direct Vector3; >=0 = vec3 at *(obj+pos_off)+deref
+  int name_off = -1;   // entity name string ptr offset
+  int type_off = -1;   // loot type string ptr offset
+  int pos_off = -1;    // entity position path: first offset
+  int pos_deref = -1;  // -1 = direct Vector3; >=0: deref level 1 offset
+  int pos_deref2 = -1; // >=0: deref level 2 offset (ptr->ptr->vec3)
   int name_tries = 0;
   int type_tries = 0;
   int pos_tries = 0;
@@ -572,142 +573,134 @@ static void probe_fields(IMemory& m, uint32_t pid,
                          const std::vector<uint64_t>& ents,
                          const std::vector<uint64_t>& loot,
                          FieldProbe& fp) {
-  // POS v3 (rev12): find the Vector3 that puts the entities near the live
-  // camera. Direct candidates 0x08..0x78 + 0x588, and Unity-style
-  // indirections through pointer fields (incl. BodyIdModel/CharacterTrans-
-  // formModel at +0x50/+0x58 per the fieldmap) -> vec3 inside the target.
-  // Two-phase BULK reads (plain reads cost ~75 ms each on this transport).
-  // Validation: >=75% samples within 1500 u AND 1..4 of them at the camera
-  // (the local player). A constant field (test #6: 12/12 "at camera") is
-  // rejected. Full per-candidate table goes to the log every attempt.
-  {
-    static const uint32_t kDirect[] = {0x08,0x10,0x18,0x20,0x28,0x30,0x38,
-                                       0x40,0x48,0x50,0x58,0x60,0x68,0x70,
-                                       0x78,0x588};
-    static const uint32_t kPtrBase[] = {0x18,0x20,0x28,0x30,0x50,0x58};
-    static const uint32_t kDeref[] = {0x20,0x28,0x30,0x38,0x40,0x80,0x90,
-                                      0x98,0x588};
-    const int ND = (int)(sizeof(kDirect) / sizeof(kDirect[0]));
-    const int NP = (int)(sizeof(kPtrBase) / sizeof(kPtrBase[0]));
-    const int NX = (int)(sizeof(kDeref) / sizeof(kDeref[0]));
-    const int NC = ND + NP * NX;
-    if (fp.pos_off < 0 && fp.pos_tries < 8 && ents.size() >= 2) {
-      if (!InterlockedCompareExchange(&g_camOk, 0, 0)) {
-        static ULONGLONG t_wait = 0;
-        ULONGLONG nw = GetTickCount64();
-        if (nw - t_wait > 10000) {
-          t_wait = nw;
-          nlog("[NZL] pos probe WAITING: camera not ready (needs chain+cam read)\n");
-        }
-      } else {
-        ++fp.pos_tries;
-        Vec3 cam = g_camPos;
-        size_t nent = ents.size() < 12 ? ents.size() : 12;
-        // Phase 1: 16 bytes per (entity, base) -> direct vec3 + ptr.
-        uint8_t p1[12 * 16 * 16] = {};
-        {
-          std::vector<BulkReq> reqs;
-          reqs.reserve(nent * ND);
-          for (size_t e = 0; e < nent; ++e)
-            for (int d = 0; d < ND; ++d)
-              reqs.push_back({ents[e] + kDirect[d], (uint32_t)((e * ND + d) * 16), 16});
-          for (size_t g = 0; g < reqs.size(); g += 64) {
-            size_t n = reqs.size() - g > 64 ? 64 : reqs.size() - g;
-            std::vector<BulkReq> part(reqs.begin() + g, reqs.begin() + g + n);
-            uint32_t maxoff = 0;
-            for (auto& r : part) if (r.offset + r.size > maxoff) maxoff = r.offset + r.size;
-            m.bulk_read(pid, part, maxoff, p1);
+  // POS v4 (rev13): SPREAD-SCAN over position paths. The transport race
+  // is fixed (memory.cpp), so one generous scan is affordable. A real
+  // position field spreads the entities across the map with 1..4 of them
+  // near the camera; garbage is constant (spread ~0) or out of bounds.
+  // Paths, most likely first per the RobRun RE (record pos +0x588):
+  //   ptr(+A) -> ptr(+B) -> vec3(+C), ptr(+A) -> vec3(+B), vec3(+A).
+  // Full per-candidate table (plaus/tot, spread, near) goes to the log.
+  if (fp.pos_off < 0 && fp.pos_tries < 8 && ents.size() >= 2) {
+    if (!InterlockedCompareExchange(&g_camOk, 0, 0)) {
+      static ULONGLONG t_wait = 0;
+      ULONGLONG nw = GetTickCount64();
+      if (nw - t_wait > 10000) {
+        t_wait = nw;
+        nlog("[NZL] pos probe WAITING: camera not ready (needs chain+cam read)\n");
+      }
+    } else {
+      ++fp.pos_tries;
+      Vec3 cam = g_camPos;
+      struct Cand { uint8_t n; uint32_t off[3]; };
+      std::vector<Cand> cands;
+      // Two-level paths through the model fields (+0x10 private model /
+      // +0x58 CharacterTransformModel) first - the RE record lives deep.
+      for (uint32_t a : {0x10u, 0x58u})
+        for (uint32_t b : {0x10u, 0x18u, 0x20u, 0x28u, 0x30u, 0x38u})
+          for (uint32_t c : {0x10u, 0x20u, 0x30u, 0x38u, 0x40u, 0x80u,
+                             0x90u, 0x588u}) {
+            Cand cd{}; cd.n = 3; cd.off[0] = a; cd.off[1] = b; cd.off[2] = c;
+            cands.push_back(cd);
           }
+      // One-level paths through every pointer field of the fieldmap.
+      for (uint32_t a : {0x10u, 0x18u, 0x20u, 0x28u, 0x30u, 0x40u, 0x48u,
+                         0x50u, 0x58u})
+        for (uint32_t d : {0x10u, 0x20u, 0x28u, 0x30u, 0x38u, 0x40u, 0x80u,
+                           0x90u, 0x98u, 0x588u}) {
+          Cand cd{}; cd.n = 2; cd.off[0] = a; cd.off[1] = d;
+          cands.push_back(cd);
         }
-        // Phase 2: vec3 at *(entity+ptrBase) + deref.
-        uint8_t p2[12 * 6 * 9 * 12] = {};
-        {
-          std::vector<BulkReq> reqs;
-          reqs.reserve(nent * NP * NX);
-          for (size_t e = 0; e < nent; ++e) {
-            for (int pb = 0; pb < NP; ++pb) {
-              uint64_t ptr = 0;
-              int d_idx = -1;
-              for (int d = 0; d < ND; ++d)
-                if (kDirect[d] == kPtrBase[pb]) { d_idx = d; break; }
-              if (d_idx < 0) continue;
-              std::memcpy(&ptr, p1 + (e * ND + d_idx) * 16, 8);
-              if (!canonical_ref(ptr)) continue;
-              for (int x = 0; x < NX; ++x) {
-                size_t slot = (size_t)((e * NP + pb) * NX + x);
-                reqs.push_back({ptr + kDeref[x], (uint32_t)(slot * 12), 12});
-              }
-            }
-          }
-          for (size_t g = 0; g < reqs.size(); g += 64) {
-            size_t n = reqs.size() - g > 64 ? 64 : reqs.size() - g;
-            std::vector<BulkReq> part(reqs.begin() + g, reqs.begin() + g + n);
-            uint32_t maxoff = 0;
-            for (auto& r : part) if (r.offset + r.size > maxoff) maxoff = r.offset + r.size;
-            m.bulk_read(pid, part, maxoff, p2);
-          }
-        }
-        // Evaluate.
-        int hits[80] = {}, near_[80] = {}, tot[80] = {};
-        for (size_t e = 0; e < nent; ++e) {
-          for (int c = 0; c < NC; ++c) {
-            Vec3 v{};
-            if (c < ND) {
-              std::memcpy(&v, p1 + (e * ND + c) * 16, 12);
-            } else {
-              int idx = c - ND;
-              int pb = idx / NX, x = idx % NX;
-              size_t slot = (size_t)((e * NP + pb) * NX + x);
-              std::memcpy(&v, p2 + slot * 12, 12);
-            }
-            if (!finite(v)) continue;
-            ++tot[c];
-            float d = length(sub(v, cam));
-            if (d < 1500.0f) ++hits[c];
-            if (d < 50.0f) ++near_[c];
-          }
-        }
-        char cline[1500];
-        int cp = 0;
-        cline[0] = 0;
-        for (int c = 0; c < NC && cp < 1360; ++c) {
-          if (tot[c] < 2) continue;
-          char tag[20];
-          if (c < ND)
-            std::snprintf(tag, sizeof(tag), "+%x", kDirect[c]);
-          else
-            std::snprintf(tag, sizeof(tag), "+%x->+%x",
-                          kPtrBase[(c - ND) / NX], kDeref[(c - ND) % NX]);
-          cp += std::snprintf(cline + cp, sizeof(cline) - cp, " %s:%d/%d/n%d",
-                              tag, hits[c], tot[c], near_[c]);
-        }
-        nlog("[NZL] pos probe try %d cam=(%.0f,%.0f,%.0f) hits/tot/near:%s\n",
-             fp.pos_tries, (double)cam.x, (double)cam.y, (double)cam.z, cline);
-        int best_c = -1, best_n = 0;
-        for (int c = 0; c < NC; ++c)
-          if (tot[c] >= 2 && hits[c] * 4 >= tot[c] * 3 &&
-              near_[c] >= 1 && near_[c] <= 4 && hits[c] > best_n) {
-            best_n = hits[c];
-            best_c = c;
-          }
-        if (best_c >= 0) {
-          if (best_c < ND) {
-            fp.pos_off = (int)kDirect[best_c];
-            fp.pos_deref = -1;
+      // Direct offsets (incl. +0x588 record case).
+      for (uint32_t a : {0x08u, 0x10u, 0x18u, 0x20u, 0x28u, 0x30u, 0x38u,
+                         0x40u, 0x48u, 0x50u, 0x58u, 0x60u, 0x68u, 0x70u,
+                         0x78u, 0x588u}) {
+        Cand cd{}; cd.n = 1; cd.off[0] = a;
+        cands.push_back(cd);
+      }
+      const int NC = (int)cands.size();
+      size_t nent = ents.size() < 24 ? ents.size() : 24;
+      std::vector<int> plaus(NC, 0), tots(NC, 0), nears(NC, 0);
+      std::vector<float> mnx(NC, 1e9f), mny(NC, 1e9f), mnz(NC, 1e9f);
+      std::vector<float> mxx(NC, -1e9f), mxy(NC, -1e9f), mxz(NC, -1e9f);
+      for (size_t e = 0; e < nent; ++e) {
+        for (int c = 0; c < NC; ++c) {
+          Vec3 v{};
+          bool ok = false;
+          if (cands[c].n == 1) {
+            ok = m.read(pid, ents[e] + cands[c].off[0], &v, 12);
           } else {
-            int idx = best_c - ND;
-            fp.pos_off = (int)kPtrBase[idx / NX];
-            fp.pos_deref = (int)kDeref[idx % NX];
+            uint64_t p = 0;
+            ok = m.read(pid, ents[e] + cands[c].off[0], &p, 8) && canonical_ref(p);
+            if (ok && cands[c].n == 3) {
+              uint64_t q = 0;
+              ok = m.read(pid, p + cands[c].off[1], &q, 8) && canonical_ref(q);
+              p = q;
+            }
+            if (ok) ok = m.read(pid, p + cands[c].off[cands[c].n - 1], &v, 12);
           }
-          nlog("[NZL] pos field @+%#x%s (%d/%d near=%d at camera)\n",
-               (unsigned)fp.pos_off, fp.pos_deref < 0 ? "" : " (indirect)",
-               best_n, tot[best_c], near_[best_c]);
-        } else if (fp.pos_tries >= 8) {
-          fp.pos_off = (int)kOffCharPos;
-          fp.pos_deref = -1;
-          nlog("[NZL] pos field NOT found after %d tries - using static +%#x\n",
-               fp.pos_tries, (unsigned)kOffCharPos);
+          if (!ok || !finite(v)) continue;
+          ++tots[c];
+          if (v.x < -4000.f || v.x > 4000.f || v.y < -4000.f || v.y > 4000.f ||
+              v.z < -4000.f || v.z > 4000.f) continue;
+          ++plaus[c];
+          if (v.x < mnx[c]) mnx[c] = v.x;
+          if (v.y < mny[c]) mny[c] = v.y;
+          if (v.z < mnz[c]) mnz[c] = v.z;
+          if (v.x > mxx[c]) mxx[c] = v.x;
+          if (v.y > mxy[c]) mxy[c] = v.y;
+          if (v.z > mxz[c]) mxz[c] = v.z;
+          if (length(sub(v, cam)) < 150.0f) ++nears[c];
         }
+      }
+      auto spread_of = [&](int c) {
+        return length(Vec3{mxx[c] - mnx[c], mxy[c] - mny[c], mxz[c] - mnz[c]});
+      };
+      char cline[2400];
+      int cp = 0;
+      cline[0] = 0;
+      for (int c = 0; c < NC && cp < 2200; ++c) {
+        if (tots[c] < 2) continue;
+        char tag[44];
+        if (cands[c].n == 1)
+          std::snprintf(tag, sizeof(tag), "+%x", cands[c].off[0]);
+        else if (cands[c].n == 2)
+          std::snprintf(tag, sizeof(tag), "+%x->+%x",
+                        cands[c].off[0], cands[c].off[1]);
+        else
+          std::snprintf(tag, sizeof(tag), "+%x->+%x->+%x", cands[c].off[0],
+                        cands[c].off[1], cands[c].off[2]);
+        cp += std::snprintf(cline + cp, sizeof(cline) - cp, " %s:%d/%d,s%.0f,n%d",
+                            tag, plaus[c], tots[c], (double)spread_of(c), nears[c]);
+      }
+      nlog("[NZL] pos probe try %d cam=(%.0f,%.0f,%.0f) plaus/tot,spread,near:%s\n",
+           fp.pos_tries, (double)cam.x, (double)cam.y, (double)cam.z, cline);
+      int best_c = -1;
+      float best_sp = 0;
+      for (int c = 0; c < NC; ++c) {
+        if (plaus[c] < 6 || tots[c] < 6) continue;
+        float sp = spread_of(c);
+        if (sp < 40.0f) continue;              // constant field
+        if (nears[c] < 1 || nears[c] > 4) continue; // local player count
+        if (sp > best_sp) { best_sp = sp; best_c = c; }
+      }
+      if (best_c >= 0) {
+        fp.pos_off = (int)cands[best_c].off[0];
+        fp.pos_deref = cands[best_c].n >= 2 ? (int)cands[best_c].off[1] : -1;
+        fp.pos_deref2 = cands[best_c].n >= 3 ? (int)cands[best_c].off[2] : -1;
+        nlog("[NZL] pos path +%#x%s%s (spread %.0f, %d near)\n",
+             (unsigned)fp.pos_off,
+             fp.pos_deref < 0 ? "" : "->+",
+             fp.pos_deref < 0 ? "" : std::to_string(fp.pos_deref).c_str(),
+             (double)best_sp, nears[best_c]);
+        if (fp.pos_deref2 >= 0)
+          nlog("[NZL] pos path depth 3, second deref +%#x\n",
+               (unsigned)fp.pos_deref2);
+      } else if (fp.pos_tries >= 8) {
+        fp.pos_off = (int)kOffCharPos;
+        fp.pos_deref = -1;
+        fp.pos_deref2 = -1;
+        nlog("[NZL] pos path NOT found after %d tries - using static +%#x\n",
+             fp.pos_tries, (unsigned)kOffCharPos);
       }
     }
   }
@@ -826,6 +819,27 @@ static int probe_entity_inner(IMemory& m, uint32_t pid,
       }
       nlog("[NZL] ents: %zu refs, klass=%s fieldmap:%s\n",
            refs.size(), outer_known ? outer : "?", fmap);
+      // Fieldmaps one level deeper (private model / transform model):
+      // shows where the position record hides.
+      for (uint64_t lvl : {0x10ull, 0x58ull}) {
+        uint64_t inner = 0;
+        if (!m.read(pid, refs[0] + lvl, &inner, 8) || !canonical_ref(inner)) continue;
+        char ik[28] = {};
+        klass_name(m, pid, inner, ik, 28);
+        char fm2[300];
+        int q = 0;
+        fm2[0] = 0;
+        for (uint64_t off = 0x10; off <= 0x48; off += 8) {
+          uint64_t r = 0;
+          char kn2[24] = {};
+          m.read(pid, inner + off, &r, 8);
+          bool ok2 = canonical_ref(r) && klass_name(m, pid, r, kn2, 24);
+          q += std::snprintf(fm2 + q, sizeof(fm2) - q, " +%llx=%s",
+                             (unsigned long long)off, ok2 ? kn2 : "-");
+        }
+        nlog("[NZL] ents +0x%llx -> %s fieldmap:%s\n",
+             (unsigned long long)lvl, ik[0] ? ik : "?", fm2);
+      }
     }
   }
   // (1) documented entry+0x30 -> entity object; EventModel (decoy seen in
@@ -1029,7 +1043,14 @@ static void read_entities(IMemory& m, uint32_t pid, const std::vector<uint64_t>&
       uint64_t pos_addr = ch + pos_off;
       if (pos_deref >= 0) {
         if (!canonical_ref(inner[k])) continue;
-        pos_addr = inner[k] + (uint64_t)pos_deref;
+        uint64_t a2 = inner[k] + (uint64_t)pos_deref;
+        if (fp.pos_deref2 >= 0) {
+          uint64_t inner2 = 0;
+          if (!m.read(pid, a2, &inner2, 8) || !canonical_ref(inner2)) continue;
+          pos_addr = inner2 + (uint64_t)fp.pos_deref2;
+        } else {
+          pos_addr = a2;
+        }
       }
       have[k] = 1;
       reqs.push_back({pos_addr, (uint32_t)(k * 17), 12});
@@ -1043,7 +1064,9 @@ static void read_entities(IMemory& m, uint32_t pid, const std::vector<uint64_t>&
         if (!e.addr || !have[k]) continue;
         std::memcpy(&e.pos, buf + k * 17, 12);
         if (!finite(e.pos)) continue;
-        if (e.pos.x == 0 && e.pos.y == 0 && e.pos.z == 0) continue; // empty slot
+        // Empty slots: exact-zero misses denormals from pointer bytes.
+        if (std::fabs(e.pos.x) < 0.01f && std::fabs(e.pos.y) < 0.01f &&
+            std::fabs(e.pos.z) < 0.01f) continue;
         std::memcpy(&e.team, buf + k * 17 + 12, 4);
         e.dead = buf[k * 17 + 16] != 0;
         // NOTE: dead is never dropped - if the offset drifts, dropping
@@ -1407,7 +1430,7 @@ static DWORD WINAPI DataThreadProc(LPVOID) {
           if (InterlockedCompareExchange(&g_scan.stop, 0, 0)) return 0;
           if (!find_pid(L"ROB RUN.exe")) return 0;
           if (++tries > 30) { all = false; break; }
-          Sleep(1000);
+          Sleep(250);
         }
         if (!all) break;
         mem.read(pid, ga + klasses[i].rva, &g_scan.kp[i], 8);
@@ -1419,7 +1442,7 @@ static DWORD WINAPI DataThreadProc(LPVOID) {
     }
     if (!InterlockedCompareExchange(&g_scan.stop, 0, 0))
       nlog("[NZL] waiting for GameAssembly.dll...\n");
-    Sleep(1500);
+    Sleep(400);
   }
   if (InterlockedCompareExchange(&g_scan.stop, 0, 0)) return 0;
   InterlockedExchange(&g_scan.stage, 4);
@@ -1444,7 +1467,7 @@ static DWORD WINAPI DataThreadProc(LPVOID) {
         InterlockedExchange64(&g_scan.found, (LONG64)gg);
         nlog("[NZL] Game=0x%llx (kernel scan)\n", (unsigned long long)gg);
       } else {
-        Sleep(1500);
+        Sleep(500);
         continue;
       }
     }
@@ -1589,7 +1612,7 @@ int main() {
     pid = find_pid(L"ROB RUN.exe");
     if (pid) break;
     nlog("[NZL] waiting for ROB RUN.exe (start the game or run NZL-Launch.ps1)...\n");
-    Sleep(2000);
+    Sleep(500);
   }
   nlog("[NZL] game pid=%lu\n", (unsigned long)pid);
 
@@ -1606,7 +1629,7 @@ int main() {
       print_transport_diag();
     }
     nlog("[NZL] waiting for driver (run NZL-LoadDriver.ps1 as admin)...\n");
-    Sleep(2000);
+    Sleep(500);
   }
   IMemory& mem = *g_mem;
   nlog("[NZL] transport OK. Finding GameAssembly...\n");
@@ -1759,10 +1782,10 @@ int main() {
                           (double)ents[0].pos.x, (double)ents[0].pos.y,
                           (double)ents[0].pos.z, (double)ents[0].dist);
           nlog("[NZL] status: chain:%d cam:%d refs:%zu ents:%zu onscreen:%d "
-               "loot:%zu onscreen:%d pos_off:%#x deref:%d name_off:%#x first:%s\n",
+               "loot:%zu onscreen:%d pos_off:%#x deref:%d deref2:%d name_off:%#x first:%s\n",
                g_chain_ok ? 1 : 0, cam.ok ? 1 : 0, charsRefs.size(), ents.size(),
                onscr, lootItems.size(), lon, (unsigned)fpSnap.pos_off,
-               fpSnap.pos_deref, (unsigned)fpSnap.name_off, samp);
+               fpSnap.pos_deref, fpSnap.pos_deref2, (unsigned)fpSnap.name_off, samp);
         }
       }
 
