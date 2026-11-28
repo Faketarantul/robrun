@@ -15,11 +15,15 @@ struct Settings {
   // Aimbot
   bool aim = false;
   int aim_key = 0x02;      // VK_RBUTTON
-  int aim_bone = 0;        // 0 Head, 1 Chest, 2 Pelvis
+  int aim_bone = 0;        // 0 Head, 1 Neck, 2 Chest, 3 Stomach, 4 Nearest
   float aim_fov = 120.0f;  // pixels
   float aim_smooth = 5.0f; // higher = smoother/slower
   bool aim_visible = false;
   bool aim_target_switch = true;
+  // Target filters (reference: Ignore knocked / civilians / clan member).
+  bool ignore_knocked = true;
+  bool ignore_civilians = false; // gated: needs role field (tools/OFFSETS.md)
+  bool ignore_clan = false;      // gated: needs clan tag field
 
   // Visuals
   bool boxes = true;

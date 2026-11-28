@@ -9,6 +9,7 @@
 #include "nzl/memory.h"
 #include "nzl/math3d.h"
 #include "nzl/settings.h"
+#include "nzl/items.h"
 #include "menu.h"
 #include <windows.h>
 #include <mmsystem.h>
@@ -165,13 +166,42 @@ static bool klass_name(IMemory& m, uint32_t pid, uint64_t obj,
   out[cap - 1] = 0;
   if (!out[0]) return false;
   for (uint32_t i = 0; i < cap - 1 && out[i]; ++i) {
-    char c = out[i];
-    if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
-          (c >= '0' && c <= '9') || c == '_' || c == '`' ||
-          c == '[' || c == ']' || c == '.'))
-      return false;
+    unsigned char c = (unsigned char)out[i];
+    // Printable ASCII only (IL2CPP generic names contain <>, +- too).
+    if (c < 33 || c > 126 || c == '"' || c == '\\') return false;
   }
   return true;
+}
+
+// Class names reverse-engineered from the reference RobRun.exe
+// (tools/RE_ROBRUN.md). Matching one of these strongly suggests a real
+// game list - garbage never carries these names.
+static bool known_klass(const char* n) {
+  static const char* kKnown[] = {
+    "Player", "BattleCharacterEntityModel", "PlayerEntityModel",
+    "BattleCharacterModel", "BattleEntitiesModel", "IBattleEntitiesModel",
+    "GameModel", "GlobalModel", "CharacterTransformModel", "CameraModel",
+    "LootEntityModel", "LootNodeEntityModel", "RandomLootEntityModel",
+    "StaticLootEntityModel", "VehicleLootEntityModel", "PlayerClientModel", 0};
+  for (int i = 0; kKnown[i]; ++i)
+    if (std::strcmp(n, kKnown[i]) == 0) return true;
+  return false;
+}
+
+// Item id -> display name from the reference item table (include/nzl/items.h).
+static const ItemInfo* find_item(const char* id) {
+  if (!id || !id[0]) return nullptr;
+  for (int i = 0; i < kItemCount; ++i)
+    if (std::strcmp(kItems[i].id, id) == 0) return &kItems[i];
+  // Prefix fallback in both directions: ids from the game may be
+  // truncated (strings are read at 18 chars) or carry variant suffixes.
+  size_t idn = std::strlen(id);
+  for (int i = 0; i < kItemCount; ++i) {
+    size_t n = std::strlen(kItems[i].id);
+    size_t c = n < idn ? n : idn;
+    if (c >= 5 && std::strncmp(kItems[i].id, id, c) == 0) return &kItems[i];
+  }
+  return nullptr;
 }
 
 static bool try_shape(IMemory& m, uint32_t pid, uint64_t base, int shape,
@@ -242,7 +272,10 @@ static int score_list(IMemory& m, uint32_t pid, const ListInfo& li,
         break;
       }
   }
-  return valid * 10 + same * 3;
+  int known = 0;
+  for (uint32_t i = 0; i < n; ++i)
+    if (names[i][0] && known_klass(names[i])) ++known;
+  return valid * 10 + same * 3 + known * 15;
 }
 
 // root1 = the chained pointer; root2 = its container object - the drift
@@ -290,14 +323,19 @@ struct ListCache {
   char klass[40] = {};
   std::vector<uint64_t> refs;
   ULONGLONG t_refresh = 0;
+  ULONGLONG t_fail = 0;   // failed-discovery backoff anchor
   bool ok = false;
 };
 
 // Refresh cached refs at most every `ms` (immediately when invalid).
+// A FAILED discovery backs off for kFailBackoffMs so a missing list can
+// never turn into a per-frame full scan (rev6's 8-second menu freeze).
+constexpr ULONGLONG kFailBackoffMs = 2000;
 static bool refresh_list(IMemory& m, uint32_t pid, uint64_t root1,
                          uint64_t root2, ListCache& c, ULONGLONG now,
                          ULONGLONG ms) {
   if (c.ok && now - c.t_refresh < ms) return true;
+  if (!c.ok && c.t_fail && now - c.t_fail < kFailBackoffMs) return false;
   ListInfo li{};
   bool got = false;
   if (c.li.shape >= 0) { // fast path: remembered shape/base
@@ -312,6 +350,7 @@ static bool refresh_list(IMemory& m, uint32_t pid, uint64_t root1,
   if (!got) {
     c.ok = false;
     c.refs.clear();
+    c.t_fail = now;
     return false;
   }
   c.li = li;
@@ -433,7 +472,7 @@ static void probe_fields(IMemory& m, uint32_t pid,
       if (!m.read(pid, ents[0] + off, &p0, 8) || !canonical_ref(p0)) continue;
       char s0[24] = {};
       if (!read_str_slot(m, pid, p0, s0, 24, true)) continue;
-      for (size_t e = 1; e < ents.size() && e < 5; ++e) {
+      for (size_t e = 1; e < ents.size() && e < 2; ++e) {
         uint64_t pe = 0;
         if (!m.read(pid, ents[e] + off, &pe, 8) || !canonical_ref(pe)) continue;
         char s1[24] = {};
@@ -533,7 +572,7 @@ struct LootItem {
   Vec2 screen{};
   bool onscreen = false;
   int category = 0;
-  char name[24] = {};
+  char name[40] = {};
 };
 
 // Read up to 18 chars of many managed strings in bulk (2 slots per
@@ -644,7 +683,7 @@ static void refresh_loot(IMemory& m, uint32_t pid, const Chain& c,
         }
         if (!finite(li.pos)) continue;
         li.dist = length(sub(li.pos, cam.pos));
-        if (li.dist > s.max_dist) continue;
+        if (cam.ok && li.dist > s.max_dist) continue;
         out.push_back(li);
       }
     }
@@ -656,8 +695,24 @@ static void refresh_loot(IMemory& m, uint32_t pid, const Chain& c,
     std::vector<std::array<char, 24>> strs;
     read_str_batch(m, pid, ptrs, strs);
     for (size_t k = 0; k < out.size(); ++k) {
-      if (strs[k].data()[0]) {
-        std::memcpy(out[k].name, strs[k].data(), sizeof(out[k].name));
+      const char* id = strs[k].data();
+      if (!id[0]) continue;
+      // Reference item table: exact display names (tools/RE_ROBRUN.md #9).
+      const ItemInfo* info = find_item(id);
+      if (info) {
+        std::strncpy(out[k].name, info->name, sizeof(out[k].name) - 1);
+        out[k].name[sizeof(out[k].name) - 1] = 0;
+        switch (info->cat) {
+          case ItemCat_Cameras:  out[k].category = 4; break; // kWorldCats Cameras
+          case ItemCat_Trunks:   out[k].category = 2; break; // Vehicles
+          case ItemCat_Cargo:    out[k].category = 5; break; // Cargo
+          case ItemCat_Bushes:   out[k].category = 9; break; // Hide Spots
+          case ItemCat_Alarms:   out[k].category = 3; break; // Alarms
+          default: out[k].category = loot_category_of(id); break;
+        }
+      } else {
+        std::strncpy(out[k].name, id, sizeof(out[k].name) - 1);
+        out[k].name[sizeof(out[k].name) - 1] = 0;
         out[k].category = loot_category_of(out[k].name);
       }
     }
@@ -678,15 +733,18 @@ static void draw_text(HDC hdc, int x, int y, COLORREF c, const char* fmt, ...) {
   TextOutA(hdc, x, y, buf, (int)std::strlen(buf));
 }
 
-// Bone offsets are ESTIMATES (bone offsets gated): char pos is the
-// feet/pelvis anchor; head ~ +1.75 m. Replace when bones are dumped.
-static Vec3 bone_offset(int bone) {
+// Target-bone heights above the position anchor (meters). Matches the
+// reference hitbox selector: Head / Neck / Chest / Stomach / Nearest.
+static float bone_height(int bone) {
   switch (bone) {
-    case 0:  return {0, 1.75f, 0};  // Head
-    case 1:  return {0, 1.30f, 0};  // Chest
-    default: return {0, 0.95f, 0};  // Pelvis
+    case 0:  return 1.75f;  // Head
+    case 1:  return 1.55f;  // Neck
+    case 2:  return 1.35f;  // Chest
+    case 3:  return 1.10f;  // Stomach
+    default: return 0.95f;  // Pelvis
   }
 }
+static Vec3 bone_offset(int bone) { return {0, bone_height(bone), 0}; }
 
 // Humanized smooth aim: exponential approach + distance-scaled speed +
 // sub-pixel creep so it always reaches the target. This is the standard
@@ -697,12 +755,16 @@ static void do_aim(const Settings& s, const Camera& cam, const std::vector<Entit
   const Entity* target = nullptr;
   if (!s.aim_target_switch && sticky) {
     for (auto& e : ents)
-      if (e.addr == sticky && e.onscreen && !e.dead) { target = &e; break; }
+      if (e.addr == sticky && e.onscreen &&
+          (!e.dead || !s.ignore_knocked)) { target = &e; break; }
   }
   if (!target) {
     float best = s.aim_fov;
     for (auto& e : ents) {
-      if (!e.onscreen || e.dead) continue;
+      if (!e.onscreen) continue;
+      if (e.dead && s.ignore_knocked) continue; // target filter: knocked
+      // ignore_civilians / ignore_clan: gated (needs role/clan fields,
+      // see tools/OFFSETS.md) - switches persist but do not filter yet.
       float dx = e.screen.x - W / 2.0f, dy = e.screen.y - H / 2.0f;
       float d = std::sqrt(dx * dx + dy * dy);
       if (d < best) { best = d; target = &e; }
@@ -711,8 +773,21 @@ static void do_aim(const Settings& s, const Camera& cam, const std::vector<Entit
   }
   if (!target) return;
 
-  // Aim at the selected bone (estimated height).
-  Vec3 aimWorld = add(target->pos, bone_offset(s.aim_bone));
+  // Aim at the selected target point. "Nearest" = the body point closest
+  // to the crosshair (reference: Ближайшая).
+  int bone = s.aim_bone;
+  if (bone == 4) {
+    float bestD = 1e12f;
+    for (int b = 0; b < 4; ++b) {
+      Vec2 tp{};
+      if (!w2s(add(target->pos, bone_offset(b)), cam.pos, cam.fwd, cam.right,
+               cam.up, s.fov, W, H, tp)) continue;
+      float ddx = tp.x - W / 2.0f, ddy = tp.y - H / 2.0f;
+      float d = ddx * ddx + ddy * ddy;
+      if (d < bestD) { bestD = d; bone = b; }
+    }
+  }
+  Vec3 aimWorld = add(target->pos, bone_offset(bone));
   Vec2 ap{};
   if (!w2s(aimWorld, cam.pos, cam.fwd, cam.right, cam.up, s.fov, W, H, ap)) return;
 
@@ -773,28 +848,134 @@ static uint64_t find_game(IMemory& mem, uint32_t pid, const uint64_t* kp,
   }
 }
 
-// Background scanner: heap re-scans run OFF the render loop so a
-// loading screen can never freeze the menu or input.
+// Background data thread: ALL game discovery runs OFF the render loop —
+// chain resolve, list discovery, field probes, names, loot. The render
+// thread only reads a snapshot and does camera + entity bulk reads, so
+// the menu stays instant even while discovery is scanning (rev6 fix).
 static struct ScanState {
   IMemory* mem = nullptr;
   uint32_t pid = 0;
   uint64_t kp[6] = {};
-  volatile LONG64 found = 0; // set by scanner, consumed by the loop
+  volatile LONG64 found = 0; // Game instance, 0 = rescan needed
   volatile LONG stop = 0;
+  volatile LONG stage = 2;   // attach progress for the diag line
 } g_scan;
 
-static DWORD WINAPI ScanThreadProc(LPVOID) {
+struct Snapshot {
+  Chain chain{};
+  bool chain_ok = false;
+  std::vector<uint64_t> chars;
+  std::vector<std::array<char, 24>> names;
+  std::vector<LootItem> loot;
+};
+static CRITICAL_SECTION g_snapCs;
+static Snapshot g_snap;
+static Vec3 g_camPos;              // last camera pos (for loot distance)
+static volatile LONG g_camOk = 0;
+
+static DWORD WINAPI DataThreadProc(LPVOID) {
+  IMemory& mem = *g_scan.mem;
+  const uint32_t pid = g_scan.pid;
+
+  // -- attach: GameAssembly -> klass RVAs -> Game instance --
   while (!InterlockedCompareExchange(&g_scan.stop, 0, 0)) {
-    if (InterlockedCompareExchange64(&g_scan.found, 0, 0) == 0) {
-      uint64_t g = find_game(*g_scan.mem, g_scan.pid, g_scan.kp, &g_scan.stop);
-      if (g) {
-        InterlockedExchange64(&g_scan.found, (LONG64)g);
+    uint64_t ga = find_game_assembly(mem, pid);
+    if (ga) {
+      struct K { uint64_t rva; const char* name; };
+      const K klasses[] = {
+        {kKlassGame, "Game"}, {kKlassGameModel, "GameModel"},
+        {kKlassBattleModel, "BattleModel"},
+        {kKlassBattleEntities, "BattleEntitiesModel"},
+        {kKlassWorldEntities, "WorldEntitiesModel"},
+        {kKlassBattleCamera, "BattleCameraModel"},
+      };
+      InterlockedExchange(&g_scan.stage, 3);
+      bool all = true;
+      for (int i = 0; i < 6; ++i) {
+        // IL2CPP metadata can lag behind the module load - poll, don't fail.
+        int tries = 0;
+        while (!validate_klass(mem, pid, ga, klasses[i].rva, klasses[i].name)) {
+          if (InterlockedCompareExchange(&g_scan.stop, 0, 0)) return 0;
+          if (!find_pid(L"ROB RUN.exe")) return 0;
+          if (++tries > 30) { all = false; break; }
+          Sleep(1000);
+        }
+        if (!all) break;
+        mem.read(pid, ga + klasses[i].rva, &g_scan.kp[i], 8);
+      }
+      if (all) {
+        std::printf("[NZL] classes OK (background attach).\n");
+        break;
+      }
+    }
+    if (!InterlockedCompareExchange(&g_scan.stop, 0, 0))
+      std::printf("[NZL] waiting for GameAssembly.dll...\n");
+    Sleep(1500);
+  }
+  if (InterlockedCompareExchange(&g_scan.stop, 0, 0)) return 0;
+  InterlockedExchange(&g_scan.stage, 4);
+
+  ListCache charsCache, lootCache;
+  FieldProbe fp;
+  std::vector<std::array<char, 24>> entNames;
+  std::vector<LootItem> lootItems;
+  Chain chain{};
+  bool chain_ok = false;
+  ULONGLONG tResolve = 0, tChainFail = 0;
+
+  while (!InterlockedCompareExchange(&g_scan.stop, 0, 0)) {
+    LONG64 g = InterlockedCompareExchange64(&g_scan.found, 0, 0);
+    if (!g) {
+      InterlockedExchange(&g_scan.stage, 4);
+      uint64_t gg = find_game(mem, pid, g_scan.kp, &g_scan.stop);
+      if (gg) {
+        InterlockedExchange64(&g_scan.found, (LONG64)gg);
+        std::printf("[NZL] Game=0x%llx (kernel scan)\n", (unsigned long long)gg);
       } else {
         Sleep(1500);
+        continue;
+      }
+    }
+    ULONGLONG now = GetTickCount64();
+    if (now - tResolve > 400) {
+      tResolve = now;
+      chain_ok = resolve_chain(mem, pid, (uint64_t)g, chain);
+      if (chain_ok) {
+        tChainFail = now;
+        InterlockedExchange(&g_scan.stage, 5);
+      } else if (now - tChainFail > 3000) {
+        InterlockedExchange64(&g_scan.found, 0); // session gone: rescan
+        tChainFail = now;
+      }
+    }
+    if (chain_ok) {
+      if (chain.chars)
+        refresh_list(mem, pid, chain.chars, chain.world, charsCache, now, 350);
+      else
+        charsCache.ok = false;
+      if (charsCache.ok && !charsCache.refs.empty())
+        refresh_names(mem, pid, charsCache.refs, fp, entNames, now, 2000);
+      if (g_settings.loot) {
+        Camera lc{};
+        lc.pos = g_camPos;
+        lc.ok = InterlockedCompareExchange(&g_camOk, 0, 0) != 0;
+        refresh_loot(mem, pid, chain, lc, g_settings, fp, lootCache,
+                     lootItems, now, 700);
+      } else if (!lootItems.empty()) {
+        lootItems.clear();
       }
     } else {
-      Sleep(500);
+      charsCache.ok = false;
     }
+
+    EnterCriticalSection(&g_snapCs);
+    g_snap.chain = chain;
+    g_snap.chain_ok = chain_ok;
+    g_snap.chars = charsCache.refs;
+    g_snap.names = entNames;
+    g_snap.loot = lootItems;
+    LeaveCriticalSection(&g_snapCs);
+    Sleep(120);
   }
   return 0;
 }
@@ -845,8 +1026,6 @@ int main() {
   std::printf("[NZL] auto-attach: waits for driver + game, reconnects across loading screens.\n");
 
   // Declared before the first goto (C++ goto cannot bypass inits).
-  uint64_t klassPtr[6] = {0};
-  uint64_t game = 0;
   HANDLE hScan = nullptr;
   WNDCLASSW wc{};
   HWND hwnd = nullptr;
@@ -879,53 +1058,13 @@ int main() {
   IMemory& mem = *g_mem;
   std::printf("[NZL] transport OK. Finding GameAssembly...\n");
 
-  // -- 3. GameAssembly module --
-  uint64_t ga = 0;
-  while (!(ga = find_game_assembly(mem, pid))) {
-    std::printf("[NZL] waiting for GameAssembly.dll...\n");
-    Sleep(2000);
-  }
-
-  // -- 4. klass RVAs (build fingerprint; hard-fail only on mismatch) --
-  {
-    struct K { uint64_t rva; const char* name; };
-    const K klasses[] = {
-      {kKlassGame, "Game"}, {kKlassGameModel, "GameModel"},
-      {kKlassBattleModel, "BattleModel"}, {kKlassBattleEntities, "BattleEntitiesModel"},
-      {kKlassWorldEntities, "WorldEntitiesModel"}, {kKlassBattleCamera, "BattleCameraModel"},
-    };
-    for (int i = 0; i < 6; ++i) {
-      for (;;) {
-        if (validate_klass(mem, pid, ga, klasses[i].rva, klasses[i].name)) break;
-        // IL2CPP metadata can lag behind the module load - keep polling
-        // instead of failing (the old hard-fail caused "exit code 5"
-        // restart loops at startup).
-        if (!find_pid(L"ROB RUN.exe")) {
-          std::printf("[NZL] game exited during startup.\n");
-          goto fail;
-        }
-        Sleep(1000);
-      }
-      mem.read(pid, ga + klasses[i].rva, &klassPtr[i], 8);
-    }
-  }
-  std::printf("[NZL] classes OK.\n");
-
-  // -- 5. Game instance (appears in lobby/match) --
-  for (;;) {
-    game = find_game(mem, pid, klassPtr);
-    if (game) break;
-    std::printf("[NZL] waiting for game session (enter lobby or match)...\n");
-    Sleep(1500);
-  }
-  std::printf("[NZL] Game=0x%llx (kernel scan)\n", (unsigned long long)game);
-
-  std::printf("[NZL] chain OK.\n");
+  // -- 3..5 (GameAssembly, klass RVAs, Game instance) now run on the
+  // background data thread: the window + menu appear IMMEDIATELY and
+  // discovery can never block the render loop (rev6's 8s freeze fix).
   if (kOffCharStats == kUnknown)
-    std::printf("[NZL] GATED: HP/armor/skeleton (no verified offsets) — see tools/OFFSETS.md.\n");
+    std::printf("[NZL] GATED: HP/armor (no verified offsets) - see tools/OFFSETS.md.\n");
   if (kOffCarsList == kUnknown)
-    std::printf("[NZL] GATED: cars list offset — see tools/OFFSETS.md.\n");
-  std::printf("[NZL] loot categories mapped from item-type strings (fast-path).\n");
+    std::printf("[NZL] GATED: cars list offset - see tools/OFFSETS.md.\n");
 
   load_settings("nzl_settings.ini", g_settings);
 
@@ -945,12 +1084,11 @@ int main() {
   SetLayeredWindowAttributes(hwnd, RGB(0, 0, 0), 0, LWA_COLORKEY);
   ShowWindow(hwnd, SW_SHOW);
 
-  // Start the background scanner (idles while the chain is healthy).
+  // Start the background data thread (attach + discovery + refresh).
+  InitializeCriticalSection(&g_snapCs);
   g_scan.mem = &mem;
   g_scan.pid = pid;
-  std::memcpy(g_scan.kp, klassPtr, sizeof(g_scan.kp));
-  InterlockedExchange64(&g_scan.found, (LONG64)game);
-  hScan = CreateThread(nullptr, 0, ScanThreadProc, nullptr, 0, nullptr);
+  hScan = CreateThread(nullptr, 0, DataThreadProc, nullptr, 0, nullptr);
 
   {
     bool prevMenuKey = false;
@@ -969,14 +1107,6 @@ int main() {
                              DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
                              CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
     HGDIOBJ oldFont = SelectObject(memDc, font);
-
-    Chain chain{};
-    resolve_chain(mem, pid, game, chain);
-    ULONGLONG tResolve = 0;
-    ListCache charsCache, lootCache;
-    FieldProbe fp;
-    std::vector<std::array<char, 24>> entNames;
-    std::vector<LootItem> lootItems;
 
     bool running = true;
     while (running) {
@@ -1019,51 +1149,31 @@ int main() {
           SetWindowDisplayAffinity(hwnd, WDA_NONE);
       }
 
-      // ---- Full per-frame reading (never hover-dependent) ----
-      // The chain re-resolves at a slow cadence (the object graph is
-      // stable between loading screens); on failure the background
-      // scanner re-finds the Game instance and this loop adopts its
-      // result - the UI never blocks.
-      if (!g_chain_ok || tFrame - tResolve > 500) {
-        tResolve = tFrame;
-        if (resolve_chain(mem, pid, game, chain)) {
-          g_chain_ok = true;
-        } else {
-          g_chain_ok = false;
-          LONG64 g2 = InterlockedCompareExchange64(&g_scan.found, 0, 0);
-          if (g2) {
-            game = (uint64_t)g2;
-            InterlockedExchange64(&g_scan.found, 0); // scanner idles again
-            if (resolve_chain(mem, pid, game, chain)) {
-              g_chain_ok = true;
-              std::printf("[NZL] re-attached to Game=0x%llx\n",
-                          (unsigned long long)game);
-            }
-          }
-        }
-      }
+      // ---- Per-frame reading: camera + entity snapshot ONLY (<=4 driver
+      // calls). Discovery/probes/names/loot run on the background data
+      // thread and publish a snapshot - the render loop never blocks.
+      Chain chain{};
+      std::vector<uint64_t> charsRefs;
+      std::vector<std::array<char, 24>> nameSnap;
+      std::vector<LootItem> lootItems;
+      EnterCriticalSection(&g_snapCs);
+      chain = g_snap.chain;
+      g_chain_ok = g_snap.chain_ok;
+      charsRefs = g_snap.chars;
+      nameSnap = g_snap.names;
+      lootItems = g_snap.loot;
+      LeaveCriticalSection(&g_snapCs);
 
       Camera cam{};
-      read_camera(mem, pid, chain, cam, g_settings.basis_quat);
-
-      // Cached ref list (self-validated, hard-capped) + slow name cache.
-      if (g_chain_ok && chain.chars)
-        refresh_list(mem, pid, chain.chars, chain.world, charsCache, tFrame, 400);
-      else
-        charsCache.ok = false;
-      if (charsCache.ok && !charsCache.refs.empty())
-        refresh_names(mem, pid, charsCache.refs, fp, entNames, tFrame, 2000);
+      if (g_chain_ok && chain.camera) {
+        read_camera(mem, pid, chain, cam, g_settings.basis_quat);
+        g_camPos = cam.pos;
+        InterlockedExchange(&g_camOk, cam.ok ? 1 : 0);
+      }
 
       std::vector<Entity> ents;
-      if (cam.ok && charsCache.ok && !charsCache.refs.empty())
-        read_entities(mem, pid, charsCache.refs, cam, g_settings, &entNames, ents);
-
-      if (g_settings.loot && g_chain_ok && cam.ok) {
-        refresh_loot(mem, pid, chain, cam, g_settings, fp, lootCache, lootItems,
-                     tFrame, 700);
-      } else if (!g_settings.loot && !lootItems.empty()) {
-        lootItems.clear();
-      }
+      if (cam.ok && !charsRefs.empty())
+        read_entities(mem, pid, charsRefs, cam, g_settings, &nameSnap, ents);
 
       // Project everything to screen (independent of any hover/aim state).
       if (cam.ok) {
@@ -1072,6 +1182,7 @@ int main() {
                            g_settings.fov, SW, SH, e.screen);
         }
         for (auto& li : lootItems) {
+          li.dist = length(sub(li.pos, cam.pos));
           li.onscreen = w2s(li.pos, cam.pos, cam.fwd, cam.right, cam.up,
                             g_settings.fov, SW, SH, li.screen);
         }
@@ -1138,7 +1249,7 @@ int main() {
         // Loot ESP.
         if (g_settings.loot) {
           for (auto& li : lootItems) {
-            if (!li.onscreen) continue;
+            if (!li.onscreen || li.dist > g_settings.max_dist) continue;
             if (g_settings.loot_filter != 0 &&
                 li.category != g_settings.loot_filter - 1)
               continue; // category filter (0 = show all)
@@ -1239,9 +1350,10 @@ int main() {
         size_t on = 0;
         for (auto& e : ents) if (e.onscreen) ++on;
         draw_text(memDc, 12, 30, RGB(120, 220, 120),
-                  "diag chain:%d cam:%d chars:%zu ents:%zu onscreen:%zu",
-                  (int)g_chain_ok, (int)cam.ok, charsCache.refs.size(),
-                  ents.size(), on);
+                  "diag chain:%d cam:%d chars:%zu ents:%zu onscreen:%zu loot:%zu stage:%d",
+                  (int)g_chain_ok, (int)cam.ok, charsRefs.size(),
+                  ents.size(), on, lootItems.size(),
+                  (int)InterlockedCompareExchange(&g_scan.stage, 0, 0));
       }
 
       // Menu.
@@ -1286,12 +1398,13 @@ int main() {
     DestroyWindow(hwnd);
   }
 
-  // Stop the scanner BEFORE tearing the transport down.
+  // Stop the data thread BEFORE tearing the transport down.
   InterlockedExchange(&g_scan.stop, 1);
   if (hScan) {
     WaitForSingleObject(hScan, 15000);
     CloseHandle(hScan);
   }
+  DeleteCriticalSection(&g_snapCs);
 
   save_settings("nzl_settings.ini", g_settings);
   // Driver tears itself down (cmd 10): worker stops, section + registry

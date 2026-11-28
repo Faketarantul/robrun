@@ -40,6 +40,9 @@ bool parse_line(const char* line, Settings& s) {
   else if (!std::strcmp(key, "show_fps")) s.show_fps = b;
   else if (!std::strcmp(key, "free_cursor")) s.free_cursor = b;
   else if (!std::strcmp(key, "aim_bone")) s.aim_bone = (int)v;
+  else if (!std::strcmp(key, "ignore_knocked")) s.ignore_knocked = b;
+  else if (!std::strcmp(key, "ignore_civilians")) s.ignore_civilians = b;
+  else if (!std::strcmp(key, "ignore_clan")) s.ignore_clan = b;
   else if (!std::strcmp(key, "aim_key")) s.aim_key = (int)v;
   else if (!std::strcmp(key, "menu_key")) s.menu_key = (int)v;
   else if (!std::strcmp(key, "fps_limit")) s.fps_limit = (int)v;
@@ -85,6 +88,8 @@ void save_settings(const std::string& path, const Settings& s) {
     (int)s.basis_quat, (int)s.visible_only, (int)s.team_color,
     (int)s.stream_proof, (int)s.show_fps, s.aim_bone, s.aim_key, s.menu_key,
     s.fps_limit, (int)s.free_cursor);
+  std::fprintf(f, "ignore_knocked=%d\nignore_civilians=%d\nignore_clan=%d\n",
+    (int)s.ignore_knocked, (int)s.ignore_civilians, (int)s.ignore_clan);
   std::fprintf(f,
     "loot_weapons=%d\nloot_ammo=%d\nloot_armor=%d\nloot_equipment=%d\n"
     "loot_medicine=%d\nloot_grenades=%d\nloot_keys=%d\nloot_tools=%d\n"

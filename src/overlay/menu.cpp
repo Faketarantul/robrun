@@ -51,7 +51,7 @@ enum Ck {
   ckAim=0, ckAimVis, ckAimSwitch, ckBoxes, ckSkel, ckHP, ckArmor, ckLabels,
   ckDead, ckTracers, ckTeam, ckVisOnly, ckRadar, ckBasisQ, ckLoot, ckLootName,
   ckLootDist, ckLootVal, ckCars, ckStream, ckFps, ckCat0=21, ckCat10=31,
-  ckCursor=32
+  ckCursor=32, ckIgnoreKnocked=33, ckIgnoreCiv=34, ckIgnoreClan=35
 };
 enum Sl { slAimFov=100, slAimSmooth, slMaxDist, slRadarRange, slFov, slFpsLimit };
 enum Dd { ddAimKey=200, ddAimBone, ddLootFilter };
@@ -98,7 +98,13 @@ const char* aim_key_name(int vk) {
   }
 }
 const char* bone_name(int b) {
-  switch (b) { case 0: return "Head"; case 1: return "Chest"; case 2: return "Pelvis"; }
+  switch (b) {
+    case 0: return "Head";
+    case 1: return "Neck";
+    case 2: return "Chest";
+    case 3: return "Stomach";
+    case 4: return "Nearest";
+  }
   return "Head";
 }
 
@@ -265,7 +271,10 @@ void Menu::render(HDC hdc, Settings& s, int screen_w, int screen_h) {
     cy += 30;
     draw_checkbox(hdc, cx, cy, cw, s.aim, "Enabled");  add_hit({cx, cy - 4, cx + cw, cy + 22}, 2, ckAim); cy += 28;
     draw_checkbox(hdc, cx, cy, cw, s.aim_visible, "Visible Only"); add_hit({cx, cy - 4, cx + cw, cy + 22}, 2, ckAimVis); cy += 28;
-    draw_checkbox(hdc, cx, cy, cw, s.aim_target_switch, "Target Switch"); add_hit({cx, cy - 4, cx + cw, cy + 22}, 2, ckAimSwitch); cy += 34;
+    draw_checkbox(hdc, cx, cy, cw, s.aim_target_switch, "Target Switch"); add_hit({cx, cy - 4, cx + cw, cy + 22}, 2, ckAimSwitch); cy += 28;
+    draw_checkbox(hdc, cx, cy, cw, s.ignore_knocked, "Ignore Knocked"); add_hit({cx, cy - 4, cx + cw, cy + 22}, 2, ckIgnoreKnocked); cy += 28;
+    draw_checkbox(hdc, cx, cy, cw, s.ignore_civilians, "Ignore Civilians (gated)"); add_hit({cx, cy - 4, cx + cw, cy + 22}, 2, ckIgnoreCiv); cy += 28;
+    draw_checkbox(hdc, cx, cy, cw, s.ignore_clan, "Ignore Clan (gated)"); add_hit({cx, cy - 4, cx + cw, cy + 22}, 2, ckIgnoreClan); cy += 34;
     text_at(hdc, cx, cy, "Aim Key", kDim); cy += 20;
     draw_dropdown(hdc, cx, cy, cw, aim_key_name(s.aim_key));
     add_hit({cx, cy, cx + cw, cy + 24}, 5, ddAimKey); cy += 36;
@@ -403,6 +412,9 @@ bool Menu::handle_click(int x, int y, Settings& s) {
           case ckStream: p = &s.stream_proof; break;
           case ckFps: p = &s.show_fps; break;
           case ckCursor: p = &s.free_cursor; break;
+          case ckIgnoreKnocked: p = &s.ignore_knocked; break;
+          case ckIgnoreCiv: p = &s.ignore_civilians; break;
+          case ckIgnoreClan: p = &s.ignore_clan; break;
           default:
             if (id >= ckCat0 && id <= ckCat0 + 10) {
               bool* cats[11] = {&s.loot_cats.weapons, &s.loot_cats.ammo, &s.loot_cats.armor,
@@ -443,7 +455,7 @@ bool Menu::handle_click(int x, int y, Settings& s) {
               if (keys[k] == s.aim_key) { s.aim_key = keys[(k + 1) % n]; break; }
             break;
           }
-          case ddAimBone: s.aim_bone = (s.aim_bone + 1) % 3; break;
+          case ddAimBone: s.aim_bone = (s.aim_bone + 1) % 5; break;
           case ddLootFilter: s.loot_filter = (s.loot_filter + 1) % 12; break;
         }
         return true;
