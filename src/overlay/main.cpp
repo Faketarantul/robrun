@@ -232,6 +232,11 @@ static bool try_shape(IMemory& m, uint32_t pid, uint64_t base, int shape,
     if (n > kListMax) return false;
     out.count = (uint32_t)n;
     out.data = b;
+  } else if (shape == 4) { // Il2Cpp array, classic: len +0x10, data +0x18
+    uint32_t cnt = 0;
+    if (!m.read(pid, base + 0x10, &cnt, 4)) return false;
+    out.count = cnt;
+    out.data = base + 0x18;
   } else {                 // *(base) is the array object
     uint64_t inner = 0;
     if (!m.read(pid, base, &inner, 8) || !canonical_ref(inner)) return false;
@@ -279,17 +284,23 @@ static int score_list(IMemory& m, uint32_t pid, const ListInfo& li,
 }
 
 // root1 = the chained pointer; root2 = its container object - the drift
-// window search finds the list even if the chained field moved.
+// window search finds the list even if the chained field moved. Covers:
+// pointer-to-array/List/vector (0..4) at the pointer or behind one field,
+// AND an inline vector stored directly in a container field (reference
+// entries walk begin/end in place).
 static bool find_entity_list(IMemory& m, uint32_t pid, uint64_t root1,
                              uint64_t root2, ListInfo& out,
                              char* class_out, uint32_t class_cap) {
   int best = -1;
   ListInfo bi{};
   char bname[40] = {};
+  int tried = 0;
   auto consider = [&](uint64_t base, uint32_t field) {
-    for (int sh = 0; sh < 4; ++sh) {
+    if (!base) return;
+    for (int sh = 0; sh < 5; ++sh) {
       ListInfo li{};
       if (!try_shape(m, pid, base, sh, li)) continue;
+      ++tried;
       char nm[40] = {};
       int sc = score_list(m, pid, li, nm, 40);
       if (sc > best) {
@@ -300,13 +311,42 @@ static bool find_entity_list(IMemory& m, uint32_t pid, uint64_t root1,
       }
     }
   };
-  if (root1) consider(root1, 0xffffffffu);
+  if (root1) {
+    consider(root1, 0xffffffffu);
+    // The chained pointer may be a wrapper object holding the list in a
+    // field (reference: entry+0x30 -> entity, list behind +0x10/+0x60).
+    if (best < 30) {
+      for (uint64_t off = 0; off <= 0x60; off += 8) {
+        uint64_t p = 0;
+        if (!m.read(pid, root1 + off, &p, 8)) continue;
+        if (canonical_ref(p)) consider(p, 0x80000000u | (uint32_t)off);
+        if (best >= 30) break;
+      }
+    }
+  }
   if (best < 30 && root2) {
-    for (uint64_t off = 0; off <= 0x90; off += 8) {
+    for (uint64_t off = 0; off <= 0x180; off += 8) {
       uint64_t p = 0;
-      if (!m.read(pid, root2 + off, &p, 8) || !canonical_ref(p)) continue;
-      consider(p, (uint32_t)off);
+      if (!m.read(pid, root2 + off, &p, 8)) continue;
+      if (canonical_ref(p)) consider(p, (uint32_t)off);
+      // Inline structure at the field itself (std::vector begin/end).
+      if (best < 30) consider(root2 + off, 0x40000000u | (uint32_t)off);
       if (best >= 30) break;
+    }
+  }
+  // Throttled diagnostics: one line per 5 s so a still-broken discovery
+  // reports its best candidate instead of silently returning nothing.
+  {
+    static ULONGLONG t_diag = 0;
+    ULONGLONG now = GetTickCount64();
+    if (now - t_diag > 5000) {
+      t_diag = now;
+      if (best >= 20)
+        std::printf("[NZL] discovery: list OK shape=%d count=%u klass=%s score=%d field=%#x\n",
+                    bi.shape, bi.count, bname, best, bi.field);
+      else
+        std::printf("[NZL] discovery: no list (tried %d shapes, best score %d, klass=%s)\n",
+                    tried, best, bname);
     }
   }
   if (best < 20) return false;
@@ -510,6 +550,133 @@ static void probe_fields(IMemory& m, uint32_t pid,
   }
 }
 
+// The reference walk shows entity lists of WRAPPER entries (entry+0x30 ->
+// BattleCharacterEntityModel). If the sampled entries are not known
+// entity classes, find the inner-object field once and remap the refs so
+// every downstream field offset (pos/team/dead/name) lands on the real
+// entity object instead of the wrapper.
+static int probe_entity_inner(IMemory& m, uint32_t pid,
+                              const std::vector<uint64_t>& refs) {
+  if (refs.size() < 2) return -1;
+  char nm[40] = {};
+  if (klass_name(m, pid, refs[0], nm, 40) && known_klass(nm)) return 0;
+  for (uint64_t off = 0x08; off <= 0x60; off += 8) {
+    uint64_t p0 = 0, p1 = 0;
+    if (!m.read(pid, refs[0] + off, &p0, 8) || !canonical_ref(p0)) continue;
+    if (!m.read(pid, refs[1] + off, &p1, 8) || !canonical_ref(p1)) continue;
+    char a[40] = {}, b[40] = {};
+    if (!klass_name(m, pid, p0, a, 40) || !klass_name(m, pid, p1, b, 40)) continue;
+    if (std::strcmp(a, b) == 0 && known_klass(a)) {
+      std::printf("[NZL] entity wrapper: inner object at +0x%llx (klass=%s)\n",
+                  (unsigned long long)off, a);
+      return (int)off;
+    }
+  }
+  return -1;
+}
+
+static void remap_entities(IMemory& m, uint32_t pid, int inner_off,
+                           std::vector<uint64_t>& refs) {
+  if (inner_off <= 0) return;
+  for (size_t i = 0; i < refs.size(); ++i) {
+    uint64_t p = 0;
+    if (m.read(pid, refs[i] + (uint64_t)inner_off, &p, 8) && canonical_ref(p))
+      refs[i] = p;
+    else
+      refs[i] = 0;
+  }
+}
+
+// ---- last-resort ref harvest -----------------------------------------
+// Collects same-class IL2CPP object refs out of the container's array
+// blobs. Covers Dictionary<T,V> (their audit validates one), unknown
+// list layouts and inline struct arrays where shape-based discovery
+// cannot win. Uses a klass->name cache so candidate checks stay cheap.
+static bool harvest_refs(IMemory& m, uint32_t pid, uint64_t root1, uint64_t root2,
+                         std::vector<uint64_t>& out) {
+  struct KC { uint64_t klass; char name[40]; };
+  std::vector<KC> kcache;
+  auto name_of = [&](uint64_t obj, char* out_name) -> bool {
+    uint64_t k = 0;
+    if (!m.read(pid, obj, &k, 8) || !k) return false;
+    for (auto& c : kcache)
+      if (c.klass == k) {
+        if (!c.name[0]) return false;
+        std::memcpy(out_name, c.name, 40);
+        return true;
+      }
+    char nm[40] = {};
+    if (!klass_name(m, pid, obj, nm, 40)) {
+      if (kcache.size() < 64) kcache.push_back({k, {}});
+      return false;
+    }
+    if (kcache.size() < 64) kcache.push_back({k, {}});
+    std::memcpy(kcache.back().name, nm, 40);
+    std::memcpy(out_name, nm, 40);
+    return true;
+  };
+
+  std::vector<uint64_t> best;
+  char bestklass[40] = {};
+  auto eat_blob = [&](uint64_t data, uint32_t bytes) {
+    if (!canonical_ref(data) || bytes < 16 || bytes > 12288) return;
+    std::vector<uint8_t> buf(bytes);
+    if (!m.read(pid, data, buf.data(), bytes)) return;
+    for (int base_off : {0, 16}) {
+      std::vector<uint64_t> grp;
+      char kn[40] = {};
+      int checks = 0;
+      for (uint32_t o = (uint32_t)base_off; o + 8 <= bytes; o += 8) {
+        uint64_t cand = 0;
+        std::memcpy(&cand, buf.data() + o, 8);
+        if (!canonical_ref(cand)) continue;
+        bool dup = false;
+        for (uint64_t x : grp) if (x == cand) { dup = true; break; }
+        if (dup) continue;
+        if (++checks > 32) break;
+        char nm[40] = {};
+        if (!name_of(cand, nm)) continue;
+        if (!kn[0]) std::memcpy(kn, nm, 40);
+        else if (std::strcmp(kn, nm) != 0) continue;
+        grp.push_back(cand);
+        if (grp.size() >= kListMax) break;
+      }
+      if (grp.size() > best.size()) {
+        best = std::move(grp);
+        std::memcpy(bestklass, kn, 40);
+      }
+    }
+  };
+  auto probe_obj = [&](uint64_t obj) {
+    if (!canonical_ref(obj)) return;
+    uint32_t cnt = 0;
+    if (m.read(pid, obj + 0x18, &cnt, 4) && cnt >= 2 && cnt <= 512)
+      eat_blob(obj + 0x20, cnt * 32 + 64);
+    if (m.read(pid, obj + 0x10, &cnt, 4) && cnt >= 2 && cnt <= 512)
+      eat_blob(obj + 0x18, cnt * 32 + 64);
+    for (uint64_t off : {0x10ull, 0x18ull, 0x28ull}) {
+      uint64_t inner = 0;
+      if (!m.read(pid, obj + off, &inner, 8) || !canonical_ref(inner)) continue;
+      if (m.read(pid, inner + 0x18, &cnt, 4) && cnt >= 2 && cnt <= 512)
+        eat_blob(inner + 0x20, cnt * 32 + 64);
+    }
+  };
+  probe_obj(root1);
+  probe_obj(root2);
+  if (best.size() < 2 && root2) {
+    for (uint64_t off = 0; off <= 0x180; off += 8) {
+      uint64_t p = 0;
+      if (!m.read(pid, root2 + off, &p, 8)) continue;
+      probe_obj(p);
+      if (best.size() >= 4) break;
+    }
+  }
+  if (best.size() < 2) return false;
+  out = std::move(best);
+  std::printf("[NZL] harvest: %zu refs klass=%s\n", out.size(), bestklass);
+  return true;
+}
+
 struct Entity {
   uint64_t addr = 0;
   Vec3 pos{};
@@ -647,8 +814,16 @@ static void refresh_loot(IMemory& m, uint32_t pid, const Chain& c,
   uint64_t arr = 0;
   if (!read_u64(m, pid, c.world + kOffLootListInWorld, arr)) arr = 0;
   if (!refresh_list(m, pid, arr, c.world, cache, now, ms)) {
-    if (cache.refs.empty()) out.clear();
-    return;
+    // Fallback harvest for unknown loot list layouts (Dictionary etc.).
+    std::vector<uint64_t> hv;
+    if (harvest_refs(m, pid, arr, c.world, hv)) {
+      cache.refs.swap(hv);
+      cache.ok = true;
+      cache.li.shape = -1;
+    } else {
+      if (cache.refs.empty()) out.clear();
+      return;
+    }
   }
   probe_fields(m, pid, {}, cache.refs, fp);
   out.clear();
@@ -922,6 +1097,8 @@ static DWORD WINAPI DataThreadProc(LPVOID) {
   Chain chain{};
   bool chain_ok = false;
   ULONGLONG tResolve = 0, tChainFail = 0;
+  int innerOff = -2;        // wrapper-entry drill: -2 unknown, -1 direct
+  ULONGLONG tInnerProbe = 0, tHarvest = 0;
 
   while (!InterlockedCompareExchange(&g_scan.stop, 0, 0)) {
     LONG64 g = InterlockedCompareExchange64(&g_scan.found, 0, 0);
@@ -954,8 +1131,28 @@ static DWORD WINAPI DataThreadProc(LPVOID) {
         refresh_list(mem, pid, chain.chars, chain.world, charsCache, now, 350);
       else
         charsCache.ok = false;
-      if (charsCache.ok && !charsCache.refs.empty())
+      if ((!charsCache.ok || charsCache.refs.empty()) &&
+          now - tHarvest > 2000) {
+        // Fallback: harvest entity refs out of the container blobs
+        // (Dictionary / unknown list layouts). Throttled to 2 s.
+        tHarvest = now;
+        std::vector<uint64_t> hv;
+        if (harvest_refs(mem, pid, chain.chars, chain.world, hv)) {
+          charsCache.refs.swap(hv);
+          charsCache.ok = true;
+          innerOff = -2;
+        }
+      }
+      if (charsCache.ok && !charsCache.refs.empty()) {
+        // Wrapper entries: resolve to the real entity objects once.
+        if (innerOff == -2 ||
+            (innerOff < 0 && now - tInnerProbe > 30000)) {
+          innerOff = probe_entity_inner(mem, pid, charsCache.refs);
+          tInnerProbe = now;
+        }
+        remap_entities(mem, pid, innerOff, charsCache.refs);
         refresh_names(mem, pid, charsCache.refs, fp, entNames, now, 2000);
+      }
       if (g_settings.loot) {
         Camera lc{};
         lc.pos = g_camPos;
