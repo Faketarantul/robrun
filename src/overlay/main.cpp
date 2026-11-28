@@ -102,6 +102,39 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
   return DefWindowProcW(h, m, w, l);
 }
 
+// rev16: cache the Game instance address across overlay restarts - the
+// kernel heap scan takes ~40 s and the pointer rarely changes while the
+// game session lives.
+static uint64_t read_game_cache() {
+  WCHAR tmp[MAX_PATH];
+  GetTempPathW(MAX_PATH, tmp);
+  WCHAR p[MAX_PATH + 16];
+  swprintf_s(p, MAX_PATH + 16, L"%snzl.chain", tmp);
+  FILE* f = _wfopen(p, L"r");
+  if (!f) return 0;
+  unsigned long long g = 0;
+  int ok = fwscanf(f, L"%llx", &g) == 1;
+  fclose(f);
+  return ok ? (uint64_t)g : 0;
+}
+static void write_game_cache(uint64_t g) {
+  WCHAR tmp[MAX_PATH];
+  GetTempPathW(MAX_PATH, tmp);
+  WCHAR p[MAX_PATH + 16];
+  swprintf_s(p, MAX_PATH + 16, L"%snzl.chain", tmp);
+  FILE* f = _wfopen(p, L"w");
+  if (!f) return;
+  fwprintf(f, L"%llx\n", (unsigned long long)g);
+  fclose(f);
+}
+static void del_game_cache() {
+  WCHAR tmp[MAX_PATH];
+  GetTempPathW(MAX_PATH, tmp);
+  WCHAR p[MAX_PATH + 16];
+  swprintf_s(p, MAX_PATH + 16, L"%snzl.chain", tmp);
+  DeleteFileW(p);
+}
+
 static uint32_t find_pid(const wchar_t* exe) {
   HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
   if (snap == INVALID_HANDLE_VALUE) return 0;
@@ -420,7 +453,7 @@ static bool find_entity_list(IMemory& m, uint32_t pid, uint64_t root1,
   auto consider = [&](uint64_t base, uint32_t field) {
     if (!base) return;
     for (int sh = 0; sh < 5; ++sh) {
-      if (scored > 20 && best > 0) return; // rev12: RTT budget
+      if (scored >= 24) return; // rev16: HARD cap - a failed discovery ran away
       if ((scored & 7) == 0) Sleep(0); // rev14: never starve the render thread
       ListInfo li{};
       if (!try_shape(m, pid, base, sh, li)) continue;
@@ -453,8 +486,8 @@ static bool find_entity_list(IMemory& m, uint32_t pid, uint64_t root1,
   }
   if (best < 30 && root2) {
     int walk = 0;
-    for (uint64_t off = 0; off <= 0x180; off += 8) {
-      if ((++walk & 15) == 0) Sleep(0); // rev14: yield for the render thread
+    for (uint64_t off = 0; off <= 0x80; off += 8) {
+      if ((++walk & 7) == 0) Sleep(1); // rev16: real yield - discovery was starving the frame
       uint64_t p = 0;
       if (!m.read(pid, root2 + off, &p, 8)) continue;
       if (canonical_ref(p)) consider(p, (uint32_t)off);
@@ -499,7 +532,7 @@ struct ListCache {
 // Refresh cached refs at most every `ms` (immediately when invalid).
 // A FAILED discovery backs off for kFailBackoffMs so a missing list can
 // never turn into a per-frame full scan (rev6's 8-second menu freeze).
-constexpr ULONGLONG kFailBackoffMs = 30000; // rev12: discovery is RTT-heavy
+constexpr ULONGLONG kFailBackoffMs = 300000; // rev16: a heavy failed scan every 30 s starved the frame
 static bool refresh_list(IMemory& m, uint32_t pid, uint64_t root1,
                          uint64_t root2, ListCache& c, ULONGLONG now,
                          ULONGLONG ms) {
@@ -669,10 +702,12 @@ static void probe_fields(IMemory& m, uint32_t pid,
       Vec3 cam = g_camPos;
       const uint32_t o0[] = { 0x10u, 0x10u, 0x58u, 0x58u,
                               0x10u, 0x18u, 0x20u, 0x28u,
-                              0x30u, 0x38u, 0x40u, 0x48u, 0x50u };
+                              0x30u, 0x38u, 0x40u, 0x48u, 0x50u,
+                              0x588u, 0x20u, 0x58u };
       const int d1[] = { -1, 0x38, 0x10, 0x38,
                          0x10, 0x10, 0x10, 0x10,
-                         0x10, 0x10, 0x10, 0x10, 0x10 };
+                         0x10, 0x10, 0x10, 0x10, 0x10,
+                         -1, 0x588, 0x588 };
       const int NC = (int)(sizeof(o0) / sizeof(o0[0]));
       std::vector<int> plaus(NC), tots(NC), nears(NC);
       std::vector<float> mnx(NC, 1e9f), mny(NC, 1e9f), mnz(NC, 1e9f);
@@ -703,6 +738,7 @@ static void probe_fields(IMemory& m, uint32_t pid,
         }
       }
       auto spread_of = [&](int c) {
+        if (!tots[c]) return 0.0f; // rev16: empty candidate showed garbage spread
         return length(Vec3{mxx[c] - mnx[c], mxy[c] - mny[c], mxz[c] - mnz[c]});
       };
       {
@@ -947,6 +983,86 @@ static void remap_entities(IMemory& m, uint32_t pid, int inner_off,
   }
 }
 
+// ---- rev16: architecture dumper ---------------------------------------
+// Writes nzl_dump.txt next to nzl_log.txt ONCE per attach: raw hexdumps
+// of the camera object, the chars array header + data, and the first
+// entities (qwords + float views of every interesting region). This is
+// the "read the game and look at its architecture" tool - the dump makes
+// the real field layout visible instead of guessed.
+static void write_dump(IMemory& m, uint32_t pid, const Chain& c,
+                       const std::vector<uint64_t>& refs) {
+  WCHAR p[MAX_PATH];
+  std::wcscpy(p, g_logPath);
+  size_t n = std::wcslen(p);
+  if (n > 12) std::wcscpy(p + n - 12, L"nzl_dump.txt");
+  else return;
+  FILE* f = _wfopen(p, L"w");
+  if (!f) return;
+  auto hexline = [&](const char* tag, uint64_t base, const uint8_t* b, uint32_t n_) {
+    std::fprintf(f, "%s @0x%llx:", tag, (unsigned long long)base);
+    for (uint32_t i = 0; i < n_ && i < 128; i += 8) {
+      uint64_t q = 0;
+      std::memcpy(&q, b + i, 8);
+      std::fprintf(f, " %04x=%016llx", i, (unsigned long long)q);
+    }
+    std::fprintf(f, "\n");
+  };
+  auto flo = [&](const char* tag, uint64_t base, const uint8_t* b, uint32_t n_) {
+    std::fprintf(f, "%s @0x%llx:", tag, (unsigned long long)base);
+    for (uint32_t i = 0; i + 4 <= n_ && i < 128; i += 4) {
+      float v = 0;
+      std::memcpy(&v, b + i, 4);
+      if (v > -1e6f && v < 1e6f && (v == 0 || std::fabs(v) > 1e-6f))
+        std::fprintf(f, " %04x=%.2f", i, (double)v);
+    }
+    std::fprintf(f, "\n");
+  };
+  std::fprintf(f, "NZL architecture dump\n");
+  std::fprintf(f, "chain: Game=0x%llx GM=0x%llx BM=0x%llx BEM=0x%llx WEM=0x%llx "
+                  "cam=0x%llx chars=0x%llx\n",
+               (unsigned long long)c.game, (unsigned long long)c.game_model,
+               (unsigned long long)c.battle, (unsigned long long)c.entities,
+               (unsigned long long)c.world, (unsigned long long)c.camera,
+               (unsigned long long)c.chars);
+  uint8_t buf[256] = {};
+  // Camera object 0x00..0x80
+  if (c.camera && m.read(pid, c.camera, buf, 0x80)) {
+    hexline("cam.qw", c.camera, buf, 0x80);
+    flo("cam.fl", c.camera, buf, 0x80);
+  }
+  // Chars array header + the first 0x100 data bytes (struct pattern).
+  if (c.chars && m.read(pid, c.chars, buf, 0x40)) {
+    hexline("chars.qw", c.chars, buf, 0x40);
+  }
+  {
+    uint8_t data[0x120] = {};
+    if (c.chars && m.read(pid, c.chars + 0x20, data, 0x120)) {
+      hexline("chars.data", c.chars + 0x20, data, 0x120);
+    }
+  }
+  // First 2 entities: klass + region hexdumps/floats.
+  for (int e = 0; e < 2 && e < (int)refs.size(); ++e) {
+    uint64_t r = refs[e];
+    char kn[40] = {};
+    klass_name(m, pid, r, kn, 40);
+    std::fprintf(f, "ent%d 0x%llx klass=%s\n", e, (unsigned long long)r, kn);
+    struct Reg { uint64_t off; uint32_t len; const char* tag; };
+    const Reg regs[] = {
+      {0x0000, 0x60, "ent.head"}, {0x0088, 0x28, "ent.hp"},
+      {0x0440, 0x30, "ent.rig"},  {0x0560, 0x58, "ent.rec"},
+    };
+    for (auto& rg : regs) {
+      uint8_t b[0x60] = {};
+      if (m.read(pid, r + rg.off, b, rg.len)) {
+        hexline(rg.tag, r + rg.off, b, rg.len);
+        flo(rg.tag, r + rg.off, b, rg.len);
+      }
+    }
+  }
+  std::fclose(f);
+  nlog("[NZL] dump written: nzl_dump.txt\n");
+}
+
 // ---- rev15: reference-binary EXACT list walk --------------------------
 // nzl_overlay.exe list reader 0x1400028d0 walks chain.chars as an ARRAY
 // OF STRUCTS (not a pointer array):
@@ -962,20 +1078,23 @@ static bool reference_walk(IMemory& m, uint32_t pid, uint64_t arr,
                            std::vector<uint64_t>& out, uint32_t* stride_out) {
   uint64_t cnt64 = 0;
   if (!m.read(pid, arr + kArrLength, &cnt64, 8)) return false;
-  if (cnt64 < 2 || cnt64 > kListMax) return false;
-  uint32_t cnt = (uint32_t)cnt64;
+  // The reference (0x1400028d0) reads the count as a qword at +0x18 and
+  // caps at 0x800. Il2Cpp arrays store capacity there - empty slots fail
+  // the filter below, so a generous cap is safe.
+  if (cnt64 < 2) return false;
+  uint32_t cnt = (uint32_t)(cnt64 > 0x800 ? 0x800 : cnt64);
   static const uint32_t kStrides[] = {
-      0x38, 0x40, 0x48, 0x50, 0x58, 0x60, 0x30, 0x28,
-      0x70, 0x80, 0xa0, 0x108, 0x5a8};
-  uint32_t ns = cnt < 10 ? cnt : 10;
+      0x18, 0x20, 0x28, 0x30, 0x38, 0x40, 0x48, 0x50,
+      0x58, 0x60, 0x70, 0x80, 0xa0, 0x108, 0x5a8};
+  uint32_t ns = cnt < 12 ? cnt : 12;
   uint32_t best_s = 0;
   int best_hits = 0;
   for (uint32_t s : kStrides) {
-    uint8_t buf[10 * 24] = {};
+    uint8_t buf[12 * 24] = {};
     std::vector<BulkReq> reqs;
     reqs.reserve(ns);
     for (uint32_t i = 0; i < ns; ++i)
-      reqs.push_back({arr + kArrData + (uint64_t)i * s + 0x20,
+      reqs.push_back({arr + kArrData + (uint64_t)i * s,
                       (uint32_t)(i * 24), 24});
     if (!m.bulk_read(pid, reqs, ns * 24, buf)) continue;
     int hits = 0;
@@ -998,7 +1117,7 @@ static bool reference_walk(IMemory& m, uint32_t pid, uint64_t arr,
     std::vector<BulkReq> reqs;
     reqs.reserve(n);
     for (uint32_t k = 0; k < n; ++k)
-      reqs.push_back({arr + kArrData + (uint64_t)(i + k) * best_s + 0x20,
+      reqs.push_back({arr + kArrData + (uint64_t)(i + k) * best_s,
                       (uint32_t)(k * 24), 24});
     if (!m.bulk_read(pid, reqs, n * 24, buf)) break;
     for (uint32_t k = 0; k < n; ++k) {
@@ -1666,11 +1785,27 @@ static DWORD WINAPI DataThreadProc(LPVOID) {
   while (!InterlockedCompareExchange(&g_scan.stop, 0, 0)) {
     LONG64 g = InterlockedCompareExchange64(&g_scan.found, 0, 0);
     if (!g) {
+      // rev16: cached instance first (instant attach on overlay restart)
+      uint64_t cg = read_game_cache();
+      if (cg) {
+        Chain tc{};
+        if (resolve_chain(mem, pid, cg, tc)) {
+          g = (LONG64)cg;
+          InterlockedExchange64(&g_scan.found, g);
+          nlog("[NZL] Game=0x%llx (cached session)\n", (unsigned long long)cg);
+        } else {
+          del_game_cache();
+          nlog("[NZL] cached Game stale - scanning\n");
+        }
+      }
+    }
+    if (!g) {
       InterlockedExchange(&g_scan.stage, 4);
       uint64_t gg = find_game(mem, pid, g_scan.kp, &g_scan.stop);
       if (gg) {
         g = gg; // must adopt it: resolve_chain below uses g
         InterlockedExchange64(&g_scan.found, (LONG64)gg);
+        write_game_cache(gg);
         nlog("[NZL] Game=0x%llx (kernel scan)\n", (unsigned long long)gg);
       } else {
         Sleep(500);
@@ -1732,6 +1867,11 @@ static DWORD WINAPI DataThreadProc(LPVOID) {
         }
       }
       charsCache.ok = !charsCache.refs.empty();
+      static bool dumped = false;
+      if (charsCache.ok && !dumped && chain.camera) {
+        dumped = true;
+        write_dump(mem, pid, chain, charsCache.refs);
+      }
       if (charsCache.ok) {
         // Wrapper entries: resolve to the real entity objects once.
         if (innerOff == -2 ||
@@ -1937,6 +2077,7 @@ int main() {
         tLastAlive = tFrame;
         if (!find_pid(L"ROB RUN.exe")) {
           nlog("[NZL] game exited — closing overlay.\n");
+          del_game_cache(); // rev16: the instance dies with the session
           break;
         }
         if (g_settings.stream_proof)
@@ -1962,6 +2103,9 @@ int main() {
       fpSnap = g_snap.fp;
       LeaveCriticalSection(&g_snapCs);
 
+      static ULONGLONG acc_read = 0, acc_paint = 0;
+      static int acc_frames = 0;
+      ULONGLONG t_s0 = GetTickCount64();
       Camera cam{};
       if (g_chain_ok && chain.camera) {
         read_camera(mem, pid, chain, cam, g_settings.basis_quat);
@@ -1995,6 +2139,8 @@ int main() {
                             g_settings.fov, SW, SH, li.screen);
         }
       }
+      ULONGLONG t_s1 = GetTickCount64();
+      acc_read += (t_s1 - t_s0);
 
       // rev11: persistent status line every 10 s - the log always shows
       // what each stage produced, without guessing.
@@ -2012,10 +2158,15 @@ int main() {
                           (double)ents[0].pos.x, (double)ents[0].pos.y,
                           (double)ents[0].pos.z, (double)ents[0].dist);
           nlog("[NZL] status: chain:%d cam:%d refs:%zu ents:%zu onscreen:%d "
-               "loot:%zu onscreen:%d pos_off:%#x deref:%d deref2:%d name_off:%#x first:%s\n",
+               "loot:%zu onscreen:%d pos_off:%#x deref:%d deref2:%d name_off:%#x first:%s "
+               "| frame: read %.1fms draw %.1fms n=%d\n",
                g_chain_ok ? 1 : 0, cam.ok ? 1 : 0, charsRefs.size(), ents.size(),
                onscr, lootItems.size(), lon, (unsigned)fpSnap.pos_off,
-               fpSnap.pos_deref, fpSnap.pos_deref2, (unsigned)fpSnap.name_off, samp);
+               fpSnap.pos_deref, fpSnap.pos_deref2, (unsigned)fpSnap.name_off, samp,
+               acc_frames ? (double)acc_read / acc_frames : 0.0,
+               acc_frames ? (double)acc_paint / acc_frames : 0.0, acc_frames);
+          acc_read = acc_paint = 0;
+          acc_frames = 0;
         }
       }
 
@@ -2143,22 +2294,27 @@ int main() {
           if (px < rx0 + 2 || px > rx0 + rw - 2 || py < ry0 + 2 || py > ry0 + rh - 2) continue;
           COLORREF c = g_settings.team_color ? (e.team ? pal.team : pal.enemy) : pal.enemy;
           HBRUSH db = CreateSolidBrush(c);
-          RECT d{px - 2, py - 2, px + 3, py + 3};
-          FillRect(memDc, &d, db);
+          HBRUSH ob = (HBRUSH)SelectObject(memDc, db);
+          HPEN dp = CreatePen(PS_SOLID, 1, c);
+          HGDIOBJ op = SelectObject(memDc, dp);
+          Ellipse(memDc, px - 3, py - 3, px + 4, py + 4); // player dot
+          SelectObject(memDc, op);
+          SelectObject(memDc, ob);
+          DeleteObject(dp);
           DeleteObject(db);
         }
-        // rev15: view-direction marker - radar rotates with the camera,
-        // up on the radar is where the camera looks.
+        // rev16: center dot = ME. Forward is up (radar rotates with the
+        // view) - no arrow, just the marker circle.
         {
-          HPEN ap = CreatePen(PS_SOLID, 2, RGB(230, 210, 80));
-          HGDIOBJ o2 = SelectObject(memDc, ap);
-          MoveToEx(memDc, cxr, cyr, nullptr);
-          LineTo(memDc, cxr, cyr - 26);
-          LineTo(memDc, cxr - 5, cyr - 19);
-          MoveToEx(memDc, cxr, cyr - 26, nullptr);
-          LineTo(memDc, cxr + 5, cyr - 19);
-          SelectObject(memDc, o2);
-          DeleteObject(ap);
+          HBRUSH mb = CreateSolidBrush(RGB(230, 210, 80));
+          HBRUSH ob = (HBRUSH)SelectObject(memDc, mb);
+          HPEN mp = CreatePen(PS_SOLID, 1, RGB(230, 210, 80));
+          HGDIOBJ op = SelectObject(memDc, mp);
+          Ellipse(memDc, cxr - 4, cyr - 4, cxr + 5, cyr + 5);
+          SelectObject(memDc, op);
+          SelectObject(memDc, ob);
+          DeleteObject(mp);
+          DeleteObject(mb);
         }
       }
 
@@ -2204,6 +2360,9 @@ int main() {
       if (g_menu.open) g_menu.render(memDc, g_settings, SW, SH);
 
       BitBlt(screenDc, 0, 0, SW, SH, memDc, 0, 0, SRCCOPY);
+      ULONGLONG t_s2 = GetTickCount64();
+      acc_paint += (t_s2 - t_s1);
+      ++acc_frames;
 
       // Menu actions.
       if (g_menu.pending_action) {
