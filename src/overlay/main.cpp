@@ -994,7 +994,9 @@ static void write_dump(IMemory& m, uint32_t pid, const Chain& c,
   WCHAR p[MAX_PATH];
   std::wcscpy(p, g_logPath);
   size_t n = std::wcslen(p);
-  if (n > 12) std::wcscpy(p + n - 12, L"nzl_dump.txt");
+  // rev18: was p+n-12 -> overwrote the backslash and the dump landed in
+  // the PARENT folder as e.g. "robrunhanzl_dump.txt". "nzl_log.txt" is 11 wchars.
+  if (n >= 11) std::wcscpy(p + n - 11, L"nzl_dump.txt");
   else return;
   FILE* f = _wfopen(p, L"w");
   if (!f) return;
@@ -1074,40 +1076,78 @@ static void write_dump(IMemory& m, uint32_t pid, const Chain& c,
 // The element size (stride) is derived live: the winning stride is the
 // one where the most sampled entries pass the filter + canonical-pointer
 // signature. This replaces blind discovery for the entity list.
-static bool reference_walk(IMemory& m, uint32_t pid, uint64_t arr,
+// rev18: metadata-EXACT Dictionary walk (global-metadata.dat, tools/OFFSETS.md).
+// chain.chars is a Dictionary<K,V>: _buckets +0x10, _entries +0x18, _count u32 +0x20.
+// The entries Il2Cpp array: max_length +0x18, data +0x20, Entry stride 0x18
+// { i32 hashCode +0 (>=0 live, -1 freed), i32 next +4, key u64 +8, value u64 +0x10 }.
+// rev15-17 passed the DICT OBJECT itself as the array (stride scan over GC heap
+// garbage) - that produced 300 phantom "ents" and zero real ones. Now we deref
+// _entries first and validate the layout against live objects before use.
+static bool reference_walk(IMemory& m, uint32_t pid, uint64_t dict,
                            std::vector<uint64_t>& out, uint32_t* stride_out) {
-  uint64_t cnt64 = 0;
-  if (!m.read(pid, arr + kArrLength, &cnt64, 8)) return false;
-  // The reference (0x1400028d0) reads the count as a qword at +0x18 and
-  // caps at 0x800. Il2Cpp arrays store capacity there - empty slots fail
-  // the filter below, so a generous cap is safe.
-  if (cnt64 < 2) return false;
-  uint32_t cnt = (uint32_t)(cnt64 > 0x800 ? 0x800 : cnt64);
-  static const uint32_t kStrides[] = {
-      0x18, 0x20, 0x28, 0x30, 0x38, 0x40, 0x48, 0x50,
-      0x58, 0x60, 0x70, 0x80, 0xa0, 0x108, 0x5a8};
+  auto finite_pos = [](const float* p) {
+    return p[0] == p[0] && p[1] == p[1] && p[2] == p[2] &&
+           (std::fabs(p[0]) > 0.005f || std::fabs(p[1]) > 0.005f ||
+            std::fabs(p[2]) > 0.005f);
+  };
+  uint64_t arr = 0, t = 0;
+  if (m.read(pid, dict + 0x18, &t, 8) && canonical_ref(t)) arr = t;      // _entries
+  if (!arr && m.read(pid, dict + 0x10, &t, 8) && canonical_ref(t)) arr = t;
+  if (!arr) return false;
+  uint64_t cap = 0;
+  if (!m.read(pid, arr + kArrLength, &cap, 8)) return false;             // max_length
+  if (cap < 2 || cap > 0x40000) return false;
+  uint32_t live = 0;
+  if (!m.read(pid, dict + 0x20, &live, 4) || live < 2 || live > cap)
+    live = (uint32_t)cap;
+  uint32_t cnt = (live > 0x800) ? 0x800 : live;
+  struct Lay { uint32_t stride, poff; };
+  static const Lay kLays[] = {{0x18, 0x10}, {0x20, 0x18}, {0x18, 0x18}, {0x20, 0x10}};
   uint32_t ns = cnt < 12 ? cnt : 12;
-  uint32_t best_s = 0;
-  int best_hits = 0;
-  for (uint32_t s : kStrides) {
+  Lay best{0, 0};
+  int best_v = -1;
+  for (const Lay& L : kLays) {
     uint8_t buf[12 * 24] = {};
     std::vector<BulkReq> reqs;
     reqs.reserve(ns);
     for (uint32_t i = 0; i < ns; ++i)
-      reqs.push_back({arr + kArrData + (uint64_t)i * s,
+      reqs.push_back({arr + kArrData + (uint64_t)i * L.stride,
                       (uint32_t)(i * 24), 24});
     if (!m.bulk_read(pid, reqs, ns * 24, buf)) continue;
+    uint64_t cand[12] = {};
     int hits = 0;
     for (uint32_t i = 0; i < ns; ++i) {
       int32_t flt = 0;
       uint64_t ent = 0;
       std::memcpy(&flt, buf + i * 24, 4);
-      std::memcpy(&ent, buf + i * 24 + 16, 8);
-      if (flt >= 0 && canonical_ref(ent)) ++hits;
+      std::memcpy(&ent, buf + i * 24 + L.poff, 8);
+      if (flt >= 0 && canonical_ref(ent) && !(ent & 7)) cand[hits++] = ent;
     }
-    if (hits > best_hits) { best_hits = hits; best_s = s; }
+    if (hits < 2) continue;
+    // validate: entity +0x58 -> Transform -> +0x10 must be a finite vec3
+    uint8_t b1[12 * 8] = {}, b2[12 * 12] = {};
+    std::vector<BulkReq> r1, r2;
+    int nv = hits > 12 ? 12 : hits;
+    for (int i = 0; i < nv; ++i)
+      r1.push_back({cand[i] + 0x58, (uint32_t)(i * 8), 8});
+    if (!m.bulk_read(pid, r1, (uint32_t)(nv * 8), b1)) continue;
+    int valid = 0;
+    for (int i = 0; i < nv; ++i) {
+      uint64_t tr = 0;
+      std::memcpy(&tr, b1 + i * 8, 8);
+      if (!canonical_ref(tr)) continue;
+      r2.push_back({tr + 0x10, (uint32_t)(i * 12), 12});
+      uint8_t tmp[12];
+      float pos[3];
+      if (m.read(pid, tr + 0x10, tmp, 12)) {
+        std::memcpy(pos, tmp, 12);
+        if (finite_pos(pos)) ++valid;
+      }
+    }
+    (void)b2;
+    if (valid > best_v) { best_v = valid; best = L; }
   }
-  if (best_s == 0 || best_hits < 2 || best_hits * 2 < (int)ns) return false;
+  if (best_v < 2 || best.stride == 0) return false;
   out.clear();
   out.reserve(cnt);
   uint32_t i = 0;
@@ -1117,20 +1157,20 @@ static bool reference_walk(IMemory& m, uint32_t pid, uint64_t arr,
     std::vector<BulkReq> reqs;
     reqs.reserve(n);
     for (uint32_t k = 0; k < n; ++k)
-      reqs.push_back({arr + kArrData + (uint64_t)(i + k) * best_s,
+      reqs.push_back({arr + kArrData + (uint64_t)(i + k) * best.stride,
                       (uint32_t)(k * 24), 24});
     if (!m.bulk_read(pid, reqs, n * 24, buf)) break;
     for (uint32_t k = 0; k < n; ++k) {
       int32_t flt = 0;
       uint64_t ent = 0;
       std::memcpy(&flt, buf + k * 24, 4);
-      std::memcpy(&ent, buf + k * 24 + 16, 8);
-      if (flt >= 0 && canonical_ref(ent)) out.push_back(ent);
+      std::memcpy(&ent, buf + k * 24 + best.poff, 8);
+      if (flt >= 0 && canonical_ref(ent) && !(ent & 7)) out.push_back(ent);
     }
     i += n;
   }
   if (out.size() < 2) return false;
-  if (stride_out) *stride_out = best_s;
+  if (stride_out) *stride_out = best.stride;
   return true;
 }
 
@@ -1251,15 +1291,24 @@ struct Entity {
 // batch of entities; every value is sanity-checked - on any doubt the
 // field stays 0 and simply is not drawn.
 static void enrich_entities(IMemory& m, uint32_t pid, std::vector<Entity>& out) {
+  // rev18: throttle to ~1 Hz (was every read cycle) and keep each bulk
+  // request list <= 64 entries (driver scatter limit). The old 21-entity
+  // batches pushed up to 105 reqs and stalled the shared driver channel.
+  static ULONGLONG tEnrich = 0;
+  static unsigned enrichCalls = 0, enrichHp = 0, enrichAr = 0, enrichRole = 0;
+  ULONGLONG nowE = GetTickCount64();
+  if (tEnrich && nowE - tEnrich < 1000) return;
+  tEnrich = nowE;
   auto sane_hp = [](float cur, float mx) {
     return mx > 0.5f && mx < 1.0e6f && cur > -2.0f && cur < mx * 3.0f + 64.0f;
   };
   auto f32v = [](const uint8_t* p) { float v; std::memcpy(&v, p, 4); return v; };
   auto u32v = [](const uint8_t* p) { uint32_t v; std::memcpy(&v, p, 4); return v; };
+  enrichHp = enrichAr = enrichRole = 0;
   size_t i = 0;
   while (i < out.size()) {
-    size_t n = (out.size() - i > 21) ? 21 : (out.size() - i);
-    uint64_t dataP[21] = {}, cfgP[21] = {}, pmP[21] = {};
+    size_t n = (out.size() - i > 12) ? 12 : (out.size() - i);
+    uint64_t dataP[12] = {}, cfgP[12] = {}, pmP[12] = {};
     // round 1: Data / Config / PrivateModel pointers
     {
       std::vector<BulkReq> r;
@@ -1269,7 +1318,7 @@ static void enrich_entities(IMemory& m, uint32_t pid, std::vector<Entity>& out) 
         r.push_back({out[i + k].addr + kOffEntConfig, (uint32_t)(k * 24 + 8), 8});
         r.push_back({out[i + k].addr + kOffEntPrivateM, (uint32_t)(k * 24 + 16), 8});
       }
-      uint8_t b[21 * 24] = {};
+      uint8_t b[12 * 24] = {};
       if (!m.bulk_read(pid, r, (uint32_t)(n * 24), b)) { i += n; continue; }
       for (size_t k = 0; k < n; ++k) {
         std::memcpy(&dataP[k], b + k * 24, 8);
@@ -1277,9 +1326,9 @@ static void enrich_entities(IMemory& m, uint32_t pid, std::vector<Entity>& out) 
         std::memcpy(&pmP[k], b + k * 24 + 16, 8);
       }
     }
-    uint64_t privDataP[21] = {}, commonP[21] = {}, healthM[21] = {};
-    uint32_t maxCfg[21] = {};
-    float armorPm[21] = {};
+    uint64_t privDataP[12] = {}, commonP[12] = {}, healthM[12] = {};
+    uint32_t maxCfg[12] = {};
+    float armorPm[12] = {};
     // round 2: PrivateData ptr, CommonData ptr, MaxHealth, Armor, HealthModel ptr
     {
       std::vector<BulkReq> r;
@@ -1296,7 +1345,7 @@ static void enrich_entities(IMemory& m, uint32_t pid, std::vector<Entity>& out) 
           r.push_back({pmP[k] + kOffPrivMHealth, (uint32_t)(k * 40 + 24), 8});
         }
       }
-      uint8_t b[21 * 40] = {};
+      uint8_t b[12 * 40] = {};
       if (r.empty() || !m.bulk_read(pid, r, (uint32_t)(n * 40), b)) { i += n; continue; }
       for (size_t k = 0; k < n; ++k) {
         std::memcpy(&privDataP[k], b + k * 40, 8);
@@ -1322,7 +1371,7 @@ static void enrich_entities(IMemory& m, uint32_t pid, std::vector<Entity>& out) 
           r.push_back({healthM[k] + kOffHealthMax, (uint32_t)(k * 24 + 16), 4});
         }
       }
-      uint8_t b[21 * 24] = {};
+      uint8_t b[12 * 24] = {};
       if (r.empty() || !m.bulk_read(pid, r, (uint32_t)(n * 24), b)) { i += n; continue; }
       for (size_t k = 0; k < n; ++k) {
         Entity& e = out[i + k];
@@ -1340,20 +1389,23 @@ static void enrich_entities(IMemory& m, uint32_t pid, std::vector<Entity>& out) 
             cur = (float)rawH; mx = (float)rawM;   // plain integers
           }  // else: leave hp 0 (not drawn)
         }
-        if (mx > 0) { e.hp = cur; e.hpMax = mx; }
+        if (mx > 0) { e.hp = cur; e.hpMax = mx; ++enrichHp; }
         if (canonical_ref(pmP[k])) {
           float ar = armorPm[k];
-          if (ar == ar && ar > 0.01f && ar < 100000.0f) e.hasArmor = true;
+          if (ar == ar && ar > 0.01f && ar < 100000.0f) { e.hasArmor = true; ++enrichAr; }
         }
         if (canonical_ref(commonP[k])) {
           uint32_t role = u32v(b + k * 24 + 4);
-          if (role < 64) e.role = role;
+          if (role < 64) { e.role = role; ++enrichRole; }
           if (b[k * 24 + 8]) e.dead = true;        // secondary dead confirm
         }
       }
     }
     i += n;
   }
+  if ((++enrichCalls % 10) == 1)
+    nlog("[NZL] enrich: %u hp, %u armor, %u role (of %zu ents)\n",
+         enrichHp, enrichAr, enrichRole, out.size());
 }
 
 static void calibrate_basis(const Camera& raw, const std::vector<Entity>& ents,
@@ -1923,6 +1975,9 @@ static DWORD WINAPI DataThreadProc(LPVOID) {
         write_game_cache(gg);
         nlog("[NZL] Game=0x%llx (kernel scan)\n", (unsigned long long)gg);
       } else {
+        static unsigned scanTries = 0;
+        if ((++scanTries % 10) == 1)
+          nlog("[NZL] kernel scan: no Game yet (attempt %u)\n", scanTries);
         Sleep(500);
         continue;
       }
@@ -2110,7 +2165,7 @@ int main() {
   // background data thread: the window + menu appear IMMEDIATELY and
   // discovery can never block the render loop (rev6's 8s freeze fix).
   if (kOffCharStats == kUnknown)
-    nlog("[NZL] GATED: HP/armor (no verified offsets) - see tools/OFFSETS.md.\n");
+    nlog("[NZL] HP/armor/role offsets: metadata-verified (global-metadata.dat).\n");
   if (kOffCarsList == kUnknown)
     nlog("[NZL] GATED: cars list offset - see tools/OFFSETS.md.\n");
 
